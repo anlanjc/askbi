@@ -12,6 +12,7 @@ import asyncio
 import json
 import re
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from ..cache import align_columns, fingerprint, get_query_cache
@@ -58,6 +59,36 @@ async def _call_llm(node: str, system: str, payload: dict, json_mode: bool = Tru
         json_mode=json_mode,
     )
     return await get_llm().chat(req)
+
+
+# ---------------- [1B7] token 级流式：增量外推通道 ----------------
+
+DELTA_SINK: ContextVar[asyncio.Queue | None] = ContextVar("askbi_delta_sink", default=None)
+"""insight 节点流式增量的外推通道（api/main.py 在 SSE 请求上下文注册）。
+
+ContextVar 而非 state 通道：增量是旁路信号（不入图状态、不落 checkpointer），
+且同一请求的 SSE 生成器与图节点共享事件循环上下文——请求级隔离由 ContextVar
+语义天然保证。无通道（脚本/评测直跑图）时节点照常流式聚合，只是不外推。"""
+
+
+async def _call_llm_stream(node: str, system: str, payload: dict) -> LLMResponse:
+    """流式版 _call_llm（[1B7]）：token 增量实时推 DELTA_SINK（SSE delta 帧源）。
+
+    聚合与记账回填走 TokenStream 统一口径——返回值与 _call_llm 的 LLMResponse
+    同构，节点层的 usage 记账/事件流逻辑零分叉。空 token 不外推（聚合不受影响）；
+    LLMError 与 chat 同语义向调用方上抛（各自降级路径不变）。
+    """
+    req = ChatRequest(
+        node=node, system=system,
+        user=json.dumps(payload, ensure_ascii=False, default=str),
+        json_mode=False, stream=True,
+    )
+    stream = get_llm().chat_stream(req)
+    sink = DELTA_SINK.get()
+    async for token in stream:
+        if token and sink is not None:
+            sink.put_nowait((node, token))
+    return stream.as_response()
 
 
 def _loose_json(text: str) -> dict:
@@ -465,16 +496,18 @@ async def insight_node(state: GraphState) -> dict:
         "只引用给定事实中已有的数值）；禁止使用『万/亿』等单位改写数字；"
         "禁止给出投资/经营建议，只描述数据。输出 3-6 句中文。"
     )
+    payload = {
+        "question": state["question"],
+        "facts": facts,
+        "revision_feedback": state.get("revision_feedback"),  # QA 打回时的整改要求
+    }
     try:
-        resp = await _call_llm(
-            "insight", system,
-            {
-                "question": state["question"],
-                "facts": facts,
-                "revision_feedback": state.get("revision_feedback"),  # QA 打回时的整改要求
-            },
-            json_mode=False,
-        )
+        if state.get("stream"):
+            # [1B7] 流式模式：token 增量经 DELTA_SINK 外推（SSE delta 帧），
+            # 聚合/记账口径与一次性路径完全一致
+            resp = await _call_llm_stream("insight", system, payload)
+        else:
+            resp = await _call_llm("insight", system, payload, json_mode=False)
     except LLMError as e:
         # 解读服务不可用 → 保留数据表与图表，叙述留空（诚实降级，不编解读）
         chart = _build_chart(state)

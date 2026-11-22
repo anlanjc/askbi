@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
 
-from .base import ChatRequest, LLMClient, LLMResponse, TokenUsage
+from .base import ChatRequest, LLMClient, LLMResponse, TokenStream, TokenUsage
 
 
 def _payload(req: ChatRequest) -> dict:
@@ -38,15 +39,57 @@ def _spec_of(p: dict):
 
 class MockLLM(LLMClient):
     async def chat(self, req: ChatRequest) -> LLMResponse:
-        handler = _HANDLERS.get(req.node, _default)
-        content = handler(_payload(req))
-        if not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False)
+        content = _content_of(req)
         return LLMResponse(
             content=content,
             usage=TokenUsage(prompt_tokens=64, completion_tokens=max(16, len(content) // 8)),
             provider="mock", model="mock-rules",
         )
+
+    def chat_stream(self, req: ChatRequest) -> TokenStream:
+        """确定性分片流式（[1B7]）：句界切片 + 定长兜底，分片可逐块复测。
+
+        拼接结果与 chat() 逐字节一致（切片只切不删，内容零损失）；usage 与
+        chat() 同口径——流式/一次性两种模式的 token 记账完全一致。
+        """
+        content = _content_of(req)
+        ts = TokenStream()
+        ts.provider, ts.model = "mock", "mock-rules"
+        ts.usage = TokenUsage(prompt_tokens=64, completion_tokens=max(16, len(content) // 8))
+        chunks = _stream_chunks(content)
+
+        async def _gen() -> AsyncIterator[str]:
+            for chunk in chunks:
+                yield chunk
+
+        return ts.bind(_gen())
+
+
+def _content_of(req: ChatRequest) -> str:
+    handler = _HANDLERS.get(req.node, _default)
+    content = handler(_payload(req))
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False)
+    return content
+
+
+# ---------------- [1B7] mock 流式分片口径 ----------------
+
+# 句界优先（。！？；\n 连同句末标点整片切出）+ 超长句定长兜底——模拟真实
+# token 流的节奏且完全确定性：finditer 两分支并集恰好覆盖全文（零丢失）。
+_MOCK_STREAM_SENTENCE_RE = re.compile(r"[^。！？；\n]*[。！？；\n]|[^。！？；\n]+$")
+_MOCK_STREAM_MAX_CHARS = 24
+
+
+def _stream_chunks(content: str) -> list[str]:
+    chunks: list[str] = []
+    for m in _MOCK_STREAM_SENTENCE_RE.finditer(content):
+        piece = m.group(0)
+        while len(piece) > _MOCK_STREAM_MAX_CHARS:
+            chunks.append(piece[:_MOCK_STREAM_MAX_CHARS])
+            piece = piece[_MOCK_STREAM_MAX_CHARS:]
+        chunks.append(piece)
+    return chunks
 
 
 # ---------------- clarifier ----------------

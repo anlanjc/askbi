@@ -10,6 +10,7 @@ class GraphState(TypedDict, total=False):
     question: str
     role: str                 # boss | south | north（行级权限）
     depth: str                # light | full（预算路由）
+    stream: bool              # [1B7] token 级流式：True 时 insight 叙述增量外推（SSE delta 帧）
     route_reason: str
 
     # 澄清

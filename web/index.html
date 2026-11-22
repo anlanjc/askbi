@@ -86,6 +86,8 @@
     <div id="samples"></div>
     <div id="inputbar">
       <input id="q" placeholder="例如：近12个月销售额趋势怎么样？" autocomplete="off">
+      <label class="sub" style="display:flex;align-items:center;gap:5px;white-space:nowrap">
+        <input type="checkbox" id="streamMode" style="padding:0;width:14px;height:14px" checked> 流式打字机</label>
       <button class="primary" id="ask">提问</button>
     </div>
   </div>
@@ -282,12 +284,15 @@ async function ask() {
       body: JSON.stringify({
         question: q, role: document.getElementById("role").value, session_id: SESSION_ID,
         thread_id: pendingThread || "", resume: !!pendingThread,   // 澄清挂起恢复（E4②）
+        stream: document.getElementById("streamMode").checked,     // [1B7] token 级流式（服务端默认 False）
       }),
     });
     pendingThread = null;
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "", finalMsg = null;
+    let liveCard = null;      // [1B7] 流式答案卡（delta 打字机渲染，final 时整块替换）
+    let insightDone = false;  // QA 修订循环会二次进入 insight：node_done 后的 delta 重置缓冲
     while (true) {
       const {done, value} = await reader.read();
       if (done) break;
@@ -297,7 +302,20 @@ async function ask() {
         const frame = buf.slice(0, idx); buf = buf.slice(idx + 2);
         if (!frame.startsWith("data: ")) continue;
         const msg = JSON.parse(frame.slice(6));
-        if (msg.type === "node_done") setStage(msg.node, msg.status);
+        if (msg.type === "node_done") {
+          setStage(msg.node, msg.status);
+          if (msg.node === "insight") insightDone = true;
+        }
+        else if (msg.type === "delta") {
+          // [1B7] token 级流式：增量按序拼接进生成中卡片（textContent 追加由 DOM 转义，无 XSS 面）
+          if (insightDone) {   // 修订循环第二次叙述：清空缓冲原地重打
+            insightDone = false;
+            if (liveCard) liveCard.querySelector(".stream-narrative").textContent = "";
+          }
+          if (!liveCard)
+            liveCard = addMsg("", `<div class="card"><h3>📊 回答 · 生成中…</h3><div class="narrative stream-narrative"></div></div>`);
+          liveCard.querySelector(".stream-narrative").textContent += msg.delta || "";
+        }
         else if (msg.type === "event") {
           logEvent(msg);
           if (msg.node === "followup")   // 指代消解说明在聊天区可见（可观测，不静默改写）
@@ -312,6 +330,8 @@ async function ask() {
         else if (msg.type === "final") finalMsg = msg;
       }
     }
+    // [1B7] final 整块替换：流式卡片移除，答案以 final 帧完整重渲染（防分片渲染伪影）
+    if (liveCard) { liveCard.remove(); liveCard = null; }
     if (finalMsg) {
       addMsg("", renderAnswer(finalMsg.answer, q));
       if (finalMsg.task_id && ANSWERS.length) ANSWERS[ANSWERS.length - 1].task = finalMsg.task_id;

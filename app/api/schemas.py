@@ -17,6 +17,9 @@ class AskRequest(BaseModel):
     resume: bool = False   # True 时 question 视为对挂起澄清的回答（Command(resume)）
     # 留空则由预算路由自动决定；显式传入可覆盖（评测用）
     depth: Literal["", "light", "full"] = ""
+    # [1B7] token 级流式：True 时 insight 叙述以 delta 帧增量推送（新增帧类型，
+    # 现有帧契约不变；final 帧契约不变）。默认 False=SSE 行为零变化。
+    stream: bool = False
 
 
 class FeedbackRequest(BaseModel):

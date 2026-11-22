@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
@@ -19,6 +21,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from ..agents.graph import get_graph
+from ..agents.nodes import DELTA_SINK
 from ..audit import get_audit_log
 from ..cache import get_query_cache
 from ..config import get_settings
@@ -61,6 +64,42 @@ async def api_key_guard(request: Request, call_next):
 
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+
+
+async def _with_deltas(updates: AsyncIterator, sink: asyncio.Queue) -> AsyncIterator[dict]:
+    """[1B7] 流式 SSE 专用：把 token 增量（sink 队列）与图节点更新（updates）
+    合并为单一迭代流——delta 以 {"__delta__": (node, token)} 伪更新形态插入主循环
+    （主循环按键名分派为 delta 帧；默认非流式模式不经此路径，行为逐字节不变）。
+
+    顺序保证：节点在完成前同步推增量（put_nowait 使 get 立即就绪）——增量就绪
+    时优先排干（continue 让位），图更新只在队列为空后才出帧，故某节点的全部
+    delta 帧严格先于其 node_done 帧（曾同轮双就绪时更新先出、增量迟到，违反
+    契约且会误触发前端修订重置）。
+    取消传播（AB-18 断连语义的流式延伸）：本迭代器被关闭/取消时，两个挂起任务
+    一并 cancel——upd_task 取消链式终止底层 astream（图运行与流式 LLM 调用同步
+    中断，任务终态由 gen() 的 finally 兜底）；纯 cancel 不 await（生成器关闭期
+    禁止挂起）。
+    """
+    it = updates.__aiter__()
+    upd_task = asyncio.ensure_future(anext(it, None))
+    tok_task = asyncio.ensure_future(sink.get())
+    try:
+        while True:
+            done, _pending = await asyncio.wait(
+                {upd_task, tok_task}, return_when=asyncio.FIRST_COMPLETED)
+            if tok_task in done:
+                node, token = tok_task.result()
+                yield {"__delta__": (node, token)}
+                tok_task = asyncio.ensure_future(sink.get())
+                continue   # 先排干增量：图更新让位到队列为空之后
+            upd = upd_task.result()   # 图异常在此浮出（与直连 async-for 同语义）
+            if upd is None:           # 图迭代耗尽：finally 取消残留 tok_task
+                return
+            yield upd
+            upd_task = asyncio.ensure_future(anext(it, None))
+    finally:
+        upd_task.cancel()
+        tok_task.cancel()
 
 
 _SUSPEND_GRAPH = None
@@ -180,12 +219,19 @@ async def ask(body: AskRequest, request: Request):
     async def gen():
         sent_events = 0
         final_state: dict = {}
+        sink_token = None   # [1B7] DELTA_SINK 的 ContextVar 令牌（流式模式注册）
+        delta_queue = None
         # ASKBI-7：try 上移覆盖首帧——生成器若在首个 yield 即被关闭（客户端秒断），
         # 也必须走 finally 释放在途标记，否则该 thread 永久不可恢复。
         try:
             yield _sse({"type": "start", "task_id": task["id"]})
             if followup_note:
                 yield _sse({"type": "event", "node": "followup", "message": followup_note})
+            if body.stream:
+                # [1B7] 流式模式：注册增量外推通道（ContextVar 传播进图执行上下文，
+                # insight 节点经它把 token 增量实时推给本生成器）
+                delta_queue = asyncio.Queue()
+                sink_token = DELTA_SINK.set(delta_queue)
             try:
                 if suspend_on and body.resume:
                     payload = Command(resume=question)   # 恢复挂起的澄清（question=用户回答）
@@ -194,8 +240,16 @@ async def ask(body: AskRequest, request: Request):
                     # 覆盖从未接线，评测用 depth=full 实际无效果。
                     payload = {"question": question, "role": body.role, "depth": body.depth,
                                "events": [], "usage": {}}
-                async for update in graph.astream(payload, config=astream_config,
-                                                  stream_mode="updates"):
+                    # [1B7] stream 透传：默认 False 时 payload 键零新增（行为零变化）
+                    if body.stream:
+                        payload["stream"] = True
+                raw_aiter = graph.astream(payload, config=astream_config,
+                                          stream_mode="updates")
+                # [1B7] 流式模式：delta 队列与图更新合并为单一流；默认模式直连
+                # astream（执行路径与现状逐字节一致）
+                aiter = (_with_deltas(raw_aiter, delta_queue)
+                         if delta_queue is not None else raw_aiter)
+                async for update in aiter:
                     if "__interrupt__" in update:        # 澄清挂起：通知客户端带 thread_id 回答
                         intr = update["__interrupt__"][0]
                         value = intr.value if isinstance(intr.value, dict) else {}
@@ -209,6 +263,10 @@ async def ask(body: AskRequest, request: Request):
                                     **value})
                         return
                     for node, delta in update.items():
+                        if node == "__delta__":          # [1B7] 流式增量 → delta 帧（新增类型）
+                            dnode, dtok = delta
+                            yield _sse({"type": "delta", "node": dnode, "delta": dtok})
+                            continue
                         if not isinstance(delta, dict):
                             continue
                         if delta.get("status"):
@@ -242,6 +300,10 @@ async def ask(body: AskRequest, request: Request):
                 "usage": usage, "elapsed_ms": round(elapsed, 1),
             })
         finally:
+            # [1B7] 增量通道注销：所有退出路径（正常/出错/clarify_pending 早退/
+            # 断连取消）必经此处，通道不跨请求泄漏。
+            if sink_token is not None:
+                DELTA_SINK.reset(sink_token)
             # ASKBI-7（评审 4.0）：resume 在途标记释放——astream 正常结束/出错/
             # clarify_pending 早退/断连取消均必经此处；释放幂等。
             # AB-6：非 resume 的执行互斥标记同样在此统一释放（suspend_on 下所有

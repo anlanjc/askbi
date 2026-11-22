@@ -284,6 +284,11 @@ async def main():
                     help="评测集：具名别名（v1/v2/v2_140/v3/v4/b/c/d/scenario）或路径（相对项目根或绝对），缺省 v1 回归集")
     ap.add_argument("--split", type=str, default=None,
                     help="只跑标记 split 的条目（如 holdout），缺省全部")
+    # AB-12 语义修正（评审 5.0 降级后残留缺口）：最低总准确率阈值——低于即
+    # SystemExit(1)（CI 门禁语义，与 run_multiturn_eval 的 acc<1.0 FAIL 对齐）。
+    # 缺省 None = 行为零变化（脚本/回归用法照旧只产报告不设门槛）。
+    ap.add_argument("--min-accuracy", type=float, default=None,
+                    help="最低总准确率阈值（0-1]，低于即非零退出（CI 门禁）；缺省 None=不设门槛")
     args = ap.parse_args()
 
     settings = get_settings()
@@ -302,6 +307,9 @@ async def main():
     out = Path("eval") / f"report_{tag}.md"
     write_report(summary, out)
     print(f"\n总准确率 {summary['accuracy']:.1%}  报告已写入 {out}")
+    if args.min_accuracy is not None and summary["accuracy"] < args.min_accuracy:
+        raise SystemExit(
+            f"FAIL：总准确率 {summary['accuracy']:.1%} 低于门槛 --min-accuracy {args.min_accuracy:.0%}")
 
 
 if __name__ == "__main__":

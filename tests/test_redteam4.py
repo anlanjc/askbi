@@ -429,10 +429,12 @@ def test_rt4_audit_flood_append_only_no_rotation(tmp_path):
     assert events[0]["detail"]["removed"] == 1199   # 最新在前
 
 
-def test_rt4_audit_list_reads_whole_file_for_limit_1(tmp_path, monkeypatch):
-    """AB-5 读放大口径钉：list(limit=1) 也要**全量读文件**（read_text 一次性
-    载入再切片）——读放大与文件大小线性相关，是"查询端点只读 + 无索引"取舍的
-    直接后果。行为断言：读到的内容 == 全文件（含最老记录）。"""
+def test_rt4_audit_list_streams_bounded_for_limit_1(tmp_path, monkeypatch):
+    """AB-5 观察项（[1B7] 落地后口径翻新）：曾钉"list(limit=1) 也全量 read_text
+    读文件"（读放大与文件大小线性）——[1B7] JSONL 升级把 list 改为**流式逐行读 +
+    deque(maxlen=limit) 只留最新 limit 条**（全量 read_text 内存尖峰收口，
+    app/audit.py::list）。行为断言：limit 语义不变（最新在前切片）+ 不再触发
+    read_text 全量读 + 顺序/过滤语义与升级前逐字一致。"""
     audit = AuditLog(path=tmp_path / "audit.jsonl")
     for i in range(400):
         audit.record("admin", "cache.clear", "query_cache", "*", {"removed": i})
@@ -446,11 +448,13 @@ def test_rt4_audit_list_reads_whole_file_for_limit_1(tmp_path, monkeypatch):
         return data
 
     monkeypatch.setattr(pathlib.Path, "read_text", spy)
-    assert len(audit.list(limit=1)) == 1            # limit 语义正确（最新在前切片）
-    assert len(reads) == 1                          # 单次 list 只读一次
-    full = orig_read(audit.path, encoding="utf-8")
-    assert len(reads[0]) == len(full)               # 读的是全文件，不是尾部窗口
-    assert '"removed": 0' in reads[0]               # 最老记录也在本次读取内
+    events = audit.list(limit=1)
+    assert len(events) == 1                       # limit 语义正确（最新在前切片）
+    assert events[0]["detail"]["removed"] == 399  # 最新记录
+    assert reads == [], "list 已改流式逐行读，不得再全量 read_text（AB-5 [1B7] 收口）"
+    # 历史 400 条仍可全量读出（跨页读取语义不变），损坏行容错与顺序保持
+    events_all = audit.list(limit=1000)
+    assert [e["detail"]["removed"] for e in events_all] == list(range(399, -1, -1))
 
 
 def test_rt4_audit_flood_with_corrupt_lines_survives(tmp_path):
@@ -467,10 +471,12 @@ def test_rt4_audit_flood_with_corrupt_lines_survives(tmp_path):
     assert all(e.get("action") == "task.clear" for e in events)
 
 
-def test_rt4_tasks_restart_full_file_read_and_cap_pinned(tmp_path, monkeypatch):
-    """AB-3 口径钉：tasks.jsonl 重启恢复**全量读文件**（无增量/索引），内存索引
-    受 ASK-9 的 200 上限淘汰（finished 淘最旧），JSONL 全量留盘可回放。行为断言：
-    单次全量读 + 内存 200 + 盘上 320 行。"""
+def test_rt4_tasks_restart_streams_and_cap_pinned(tmp_path, monkeypatch):
+    """AB-3 口径钉（[1B7] 落地后口径翻新）：曾钉"tasks.jsonl 重启恢复全量
+    read_text 读文件"——[1B7] JSONL 升级把 _load 改为**流式逐行读**（全量
+    read_text 内存尖峰收口，app/api/task_store.py::_load），内存索引仍受 ASK-9
+    的 200 上限淘汰（finished 淘最旧），JSONL 全量留盘可回放。行为断言：
+    不再触发 read_text 全量读 + 内存 200 + 盘上 320 行。"""
     path = tmp_path / "tasks.jsonl"
     lines = []
     for i in range(320):
@@ -492,12 +498,10 @@ def test_rt4_tasks_restart_full_file_read_and_cap_pinned(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pathlib.Path, "read_text", spy)
     store = TaskStore(path=path)
-    full = orig_read(path, encoding="utf-8")
-    assert len(reads) == 1 and len(reads[0]) == len(full), \
-        "AB-3 口径：重启一次全量读文件（无增量恢复）"
+    assert reads == [], "AB-3 [1B7]：重启加载已改流式逐行读，不得再全量 read_text"
     assert len(store._tasks) == 200                  # ASK-9 内存上限
     assert "t0000" not in store._tasks and "t0319" in store._tasks   # 淘最旧 finished
-    assert full.count('"id": "t') == 320             # 盘上全量留盘（回放面不变）
+    assert path.read_text(encoding="utf-8").count('"id": "t') == 320   # 盘上全量留盘（回放面不变）
 
 
 def test_rt4_audit_storm_8_threads_lines_atomic(tmp_path):

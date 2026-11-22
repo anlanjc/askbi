@@ -14,9 +14,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..config import get_settings
+from ..jsonl_rotation import needs_newline_heal, rotate_if_needed, rotated_paths
 
 # ASK-9：内存索引上限——淘汰仅影响常驻查询窗口，JSONL 全量留盘可回放
 _MAX_IN_MEMORY = 200
+
+# [1B7] JSONL 大小轮转（评审 5.0 AB-3/AB-5 观察项）：超 N 字节换新保留 K 份。
+# 缺省 10 MB / 5 份——tasks.jsonl 曾实测 6.6 MB 无界单文件增长；轮转后重启
+# 加载跨编号备份流式逐行读（旧→新，last-wins 去重），内存尖峰与文件体积同步
+# 受控。构造参数显式覆盖（测试用极小值），None=取缺省。
+_ROTATE_MAX_BYTES_DEFAULT = 10 * 1024 * 1024
+_ROTATE_KEEP_DEFAULT = 5
 
 # AB-18②：resume 在途标记 TTL——超过此占用时长视为"生成器未启动窗口"的死标记
 # （starlette 首帧 send 前不保证首迭代生成器、从不 aclose StreamingResponse——
@@ -35,11 +43,20 @@ def _default_resume_ttl_seconds() -> float:
 
 
 class TaskStore:
-    def __init__(self, path: Path | None = None, resume_ttl_seconds: float | None = None):
+    def __init__(self, path: Path | None = None, resume_ttl_seconds: float | None = None,
+                 rotate_max_bytes: int | None = None, rotate_keep: int | None = None):
         self.path = path or (get_settings().db_abs_path.parent / "tasks.jsonl")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.rotate_max_bytes = (
+            _ROTATE_MAX_BYTES_DEFAULT if rotate_max_bytes is None else rotate_max_bytes
+        )
+        self.rotate_keep = _ROTATE_KEEP_DEFAULT if rotate_keep is None else rotate_keep
         self._tasks: dict[str, dict] = {}
         self._lock = threading.Lock()   # 守护管理面复合变更窗口（见 clear）
+        # [1B7] 追加/轮转写锁：JSONL 落盘与轮转改名的串行化窗口（与 _lock 分离——
+        # _lock 守内存索引，_write_lock 守文件；追加路径只取 _write_lock，不反向
+        # 嵌套，无死锁面）。
+        self._write_lock = threading.Lock()
         # AB-HR2：thread_id → 属主哈希注册表（仅属主隔离开启且有挂起拓扑时写入）。
         # 与 InMemorySaver checkpointer 同生命周期：挂起的 thread 本就不跨重启，
         # 内存态注册表不引入新的持久化面。FIFO 上限防长跑无界增长（ASK-9 同思路）。
@@ -133,23 +150,32 @@ class TaskStore:
             del self._resuming_threads[thread_id]
 
     def _load(self) -> None:
-        if not self.path.exists():
-            return
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
+        """[1B7] 流式逐行读（评审 5.0 AB-3：全量 read_text 内存尖峰收口）。
+
+        轮转后历史跨编号备份（.K 最旧 … .1 次新 + 活动文件最新）——按旧→新序
+        逐行回放，同 id 后写覆盖先写（与单文件时代 last-wins 语义逐字一致）。
+        撕裂行/损坏行跳过（追加日志的有意容错，不因轮转改变）。
+        """
+        files = [*rotated_paths(self.path, self.rotate_keep), self.path]
+        for file in files:
+            if not file.exists():
                 continue
-            try:
-                t = json.loads(line)
-                # ASKBI-1（评审 4.0）：JSONL 里滞留的 running 条目在载入时即标终态——
-                # 重启后不可能还有在跑的 SSE（进程都死了），历史僵尸必须可被淘汰，
-                # 否则把 ASK-9 的 200 上限永久顶满（载入不淘汰曾使其不可回收）。
-                # 内存态标记；JSONL 追加日志保持原样可回放。
-                if t.get("status") == "running":
-                    t.update(status="done", kind="aborted",
-                             answer={"kind": "aborted", "message": "服务重启，任务中断"})
-                self._tasks[t["id"]] = t
-            except Exception:  # noqa: BLE001, S112  # 损坏行跳过（追加日志的有意容错）
-                continue
+            with file.open(encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        t = json.loads(line)
+                        # ASKBI-1（评审 4.0）：JSONL 里滞留的 running 条目在载入时即标终态——
+                        # 重启后不可能还有在跑的 SSE（进程都死了），历史僵尸必须可被淘汰，
+                        # 否则把 ASK-9 的 200 上限永久顶满（载入不淘汰曾使其不可回收）。
+                        # 内存态标记；JSONL 追加日志保持原样可回放。
+                        if t.get("status") == "running":
+                            t.update(status="done", kind="aborted",
+                                     answer={"kind": "aborted", "message": "服务重启，任务中断"})
+                        self._tasks[t["id"]] = t
+                    except Exception:  # noqa: BLE001, S112  # 损坏行跳过（追加日志的有意容错）
+                        continue
         self._evict_if_over()   # ASKBI-1：载入同样受 200 上限约束（淘汰此前只在 create 触发）
 
     def create(self, question: str, role: str, owner: str | None = None,
@@ -260,8 +286,17 @@ class TaskStore:
         return t
 
     def _append(self, t: dict) -> None:
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(t, ensure_ascii=False, default=str) + "\n")
+        """[1B7] 追加落盘 + 大小轮转（写锁串行化：追加与轮转改名零交叉）。
+
+        超限先轮转（.1…K 份编号备份）；现存文件末行缺换行（崩溃撕裂残留）时
+        先补 \n 再写——新记录不得与撕裂半行拼行（拼行会随撕裂行被容错吞掉）。
+        """
+        line = json.dumps(t, ensure_ascii=False, default=str) + "\n"
+        with self._write_lock:
+            size = rotate_if_needed(self.path, self.rotate_max_bytes, len(line), self.rotate_keep)
+            prefix = "\n" if needs_newline_heal(self.path, size) else ""
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(prefix + line)
 
     def clear(self, audit: Callable[[dict], None] | None = None) -> dict:
         """管理面任务清除：JSONL 归档改名 + 内存索引清空。
@@ -269,8 +304,10 @@ class TaskStore:
         审计与变更在同一把锁窗口内先后落盘（"同事务"的 JSONL 翻译，语义见 app/audit.py
         模块头）：审计回调写失败 → 立即回滚（归档文件改名回去 + 内存索引恢复）并向上抛，
         不存在"改了但没记"或"记了但没改"的窗口。
+        [1B7] 归档改名挪进写锁窗口：与追加/大小轮转共用 _write_lock，管理面归档
+        不再与并发追加在同一文件上赛跑（改名原子性此前靠行级小写入的运气）。
         """
-        with self._lock:
+        with self._lock, self._write_lock:
             snapshot = dict(self._tasks)
             removed = len(snapshot)
             archived_to = self._rotate_file()
@@ -306,6 +343,26 @@ class TaskStore:
 
     def get(self, task_id: str) -> dict | None:
         return self._tasks.get(task_id)
+
+    def terminal_kind_counts(self) -> dict[str, int]:
+        """[1B7] 任务终态分布（/metrics 运行时计数的数据源，只读不双写）。
+
+        口径 = 常驻内存窗口（ASK-9 的 200 上限内）按 answer.kind 计数；running
+        不入终态分布（用 running_count 单列）。clarify_pending 是挂起态而非终态，
+        同样单列——终态 kind 词表：answer / clarify / refusal / error / aborted。
+        Prometheus 面渲染成 askbi_task_terminal{kind=...} 系列（见 app/obs/metrics.py）。
+        """
+        counts: dict[str, int] = {}
+        running = 0
+        with self._lock:
+            for t in self._tasks.values():
+                kind = t.get("kind")
+                if t.get("status") == "running" or kind is None:
+                    running += 1
+                    continue
+                counts[kind] = counts.get(kind, 0) + 1
+        counts["running"] = running
+        return counts
 
     def usage_stats(self, tenant: str | None = None) -> dict:
         """token 记账聚合（/api/metrics 的数据源）。

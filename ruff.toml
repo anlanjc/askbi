@@ -1,0 +1,16 @@
+# [1B7] ruff 规则面（CI lint job 与本地同一配置）。
+#
+# 取舍（如实披露）：不修存量、只挡新增——**不覆盖 select**，走 ruff 内建默认集
+# （ruff 0.17.x 默认含 E4/E7/E9/F + isort/pyupgrade/bugbear/bandit 高置信子集等
+# 约 800 条规则）。实测本仓 app/tests/scripts 在该默认集下 0 违规（旧版 ruff>=0.5
+# 默认仅 E4/E7/E9/F，同样 0 违规——两个基线都不需要放行存量）。
+# 宽口径盘点（未启用、仅披露存量量，供后续收紧决策参考）：
+#   E501×1533 / S 全量×1237 / RUF 全量×8858 / B 全量×25 / PLW×16 / SIM×3 / C4×4 / RET×4
+#   （收紧任意一类前先清存量——本批不动，避免"规则上线即红"）
+target-version = "py312"
+line-length = 100   # 仅信息口径（默认集不含 E501，无实际拒绝面）
+
+[lint.per-file-ignores]
+# 测试代码：断连/容错场景的 try-except-continue 与生产加载端同款容错策略
+# （损坏行跳过是有意行为，tests/test_metrics.py::_all_lines 注释已说明）
+"tests/*" = ["S112"]

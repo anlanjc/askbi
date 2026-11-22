@@ -6,9 +6,28 @@ on:
   pull_request:
 
 jobs:
+  # ── [1B7] lint 门禁：ruff（宽松规则集——ruff 内建默认集实测存量 0 违规，
+  # 只挡新增；规则取舍与存量盘点见 ruff.toml 注释）──────────────────────────
+  ruff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (ruff 随 requirements 统一版本)
+        run: pip install -r requirements.txt
+
+      - name: Ruff lint (app / tests / scripts)
+        run: ruff check app tests scripts
+
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15   # [1B7] 扩容后预算：pytest ~2min + 数据集自检 ~2min + 评测三套 ~1min
     steps:
       - uses: actions/checkout@v4
 
@@ -29,11 +48,35 @@ jobs:
       - name: Dataset v2 gold self-check (compiler-generated, 116 items)
         run: python scripts/build_dataset_v2.py --check
 
+      # [1B7] v3/B/C/D 构建期自检进 CI（金标 compile_sql 同源 + mock 重答比对；
+      # B/C/D 缺库时自检入口自动按固定种子生成，无需额外步骤）
+      - name: Dataset v3 gold self-check (300 items, frozen 148 + expansion 152)
+        run: python scripts/build_dataset_v3_300.py --check
+
+      - name: Dataset B/C/D gold self-check (multi-source builders)
+        run: |
+          python scripts/build_dataset_b.py --check
+          python scripts/build_dataset_c.py --check
+          python scripts/build_dataset_d.py --check
+
       - name: Evaluation smoke (v1, 33 items, mock provider)
-        run: python scripts/run_eval.py
+        run: python scripts/run_eval.py --min-accuracy 1.0
 
       - name: Evaluation full (v2, 116 items, mock provider)
-        run: python scripts/run_eval.py --dataset eval/dataset_v2.json
+        run: python scripts/run_eval.py --dataset eval/dataset_v2.json --min-accuracy 1.0
+
+      # [1B7] v3 300 条 mock smoke（实测 ~40s，CI 可承受）——AB-12 语义修正落地：
+      # 评测失败显式 SystemExit(1)（此前 accuracy 只是报告数字，CI 恒绿）
+      - name: Evaluation v3 300-item smoke (mock provider, min-accuracy gate)
+        run: python scripts/run_eval.py --dataset v3 --min-accuracy 1.0
+
+      # [1B7] 多轮回归（30 条 64 轮 mock，实测 ~6s；自带 acc<1.0 → SystemExit）
+      - name: Multiturn regression (30 items, 64 turns, mock provider)
+        run: python scripts/run_multiturn_eval.py
+
+      # [1B7] 故障注入（6 场景 mock，实测 ~4s；零崩溃门禁——任何场景崩溃 exit 1）
+      - name: Fault injection (6 scenarios, mock, zero-crash gate)
+        run: python scripts/fault_inject.py
 
       - name: Upload eval report
         if: always()

@@ -22,6 +22,11 @@ mcp>=2.0
 # web
 fastapi>=0.111
 uvicorn>=0.30
+# 可观测（[1B7]）：OTel SDK 指标骨架（/metrics Prometheus 抓取面主路径）。
+# 缺席时自动降级为内置兜底实现（同接口同输出，app/obs/metrics.py 模块头）——
+# 依赖在 requirements 是主路径声明，降级路径是零配置环境的容错而非替代。
+opentelemetry-sdk>=1.28
+opentelemetry-api>=1.28
 # dev
 pytest>=8.2
 pytest-asyncio>=0.23

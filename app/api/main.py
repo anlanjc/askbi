@@ -68,6 +68,53 @@ async def api_key_guard(request: Request, call_next):
     return await call_next(request)
 
 
+class RequestMetricsMiddleware:
+    """[1B7] 请求计数/延迟观测（app/obs/metrics.py 的 Prometheus 抓取面数据源）。
+
+    **纯 ASGI 中间件（不是 BaseHTTPMiddleware）**：实测（test_rt4_disc_storm
+    断连风暴）第二个 BaseHTTPMiddleware 层会扰动 SSE 断连取消传播——4 路并发
+    断连时部分生成器收不到取消、任务滞留 running（基线单层无此现象，10/10 vs
+    加层后随机失败）。纯 ASGI 的 send/receive 逐字透传，断连取消链路与基线
+    完全一致；只多一层观测包装（send 包装读状态码，receive 原样）。
+
+    只记聚合计数（方法/归一路由/状态码/时长），不记路径参数明文（normalize_route
+    收敛任务 id 等动态段）。延迟口径 = self.app 返回/抛出全程（SSE 为流式全程，
+    含断连取消点）；取消/断连路径（BaseException）按 499 口径留痕后原样上抛。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":   # websocket/lifespan 原样透传（不观测）
+            await self.app(scope, receive, send)
+            return
+        from ..obs.metrics import normalize_route, observe_request
+
+        route = normalize_route(scope.get("path", ""))
+        method = scope.get("method", "GET")
+        t0 = time.perf_counter()
+        status_code = 500
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message.get("status", 500)
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except BaseException:
+            observe_request(method, route, 499, time.perf_counter() - t0)
+            raise
+        observe_request(method, route, status_code, time.perf_counter() - t0)
+
+
+# 注册顺序：add_middleware 后加者先执行（在最外层）——纯 ASGI 观测层在最外，
+# 逐字透传 receive/send，内层 api_key_guard 的断连取消链路与基线一致
+app.add_middleware(RequestMetricsMiddleware)
+
+
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
@@ -570,7 +617,21 @@ async def health():
     return {"status": "ok", "db": str(db), "db_exists": db_ok, "llm": s.llm_provider}
 
 
-# 静态前端（放最后，避免吞掉 /api 路由）
+@app.get("/metrics")
+async def prometheus_metrics():
+    """[1B7] Prometheus 文本格式抓取面（无鉴权只读，口径区分见 app/obs/metrics.py 模块头）。
+
+    与 /api/metrics（鉴权面 token 记账）互不覆盖：本端点零任务明文零成本口径，
+    只暴露请求计数/延迟直方图/运行时健康计数——抓取器（Prometheus/Grafana）
+    直连面；放 /metrics 而非 /api/metrics/prometheus 是为豁免 /api key 中间件
+    （无鉴权只读，与 /api/health 同级的暴露面）。
+    """
+    from ..obs.metrics import CONTENT_TYPE, render_metrics
+
+    return Response(content=render_metrics(), media_type=CONTENT_TYPE)
+
+
+# 静态前端（放最后，避免吞掉 /api 路由）——/metrics 路由必须在本挂载之前注册
 _web_dir = Path(__file__).resolve().parent.parent.parent / "web"
 if _web_dir.exists():
     app.mount("/", StaticFiles(directory=str(_web_dir), html=True), name="web")

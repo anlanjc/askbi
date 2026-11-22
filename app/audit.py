@@ -21,18 +21,42 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from .config import get_settings
+from .jsonl_rotation import needs_newline_heal, rotate_if_needed, rotated_paths
+
+# [1B7] JSONL 大小轮转缺省（评审 5.0 AB-3/AB-5，与 task_store 同参数同语义）
+_ROTATE_MAX_BYTES_DEFAULT = 10 * 1024 * 1024
+_ROTATE_KEEP_DEFAULT = 5
 
 
 class AuditLog:
-    """追加式 JSONL 审计日志（损坏行跳过，容错策略与 TaskStore 一致）。"""
+    """追加式 JSONL 审计日志（损坏行跳过，容错策略与 TaskStore 一致）。
 
-    def __init__(self, path: Path | None = None):
+    [1B7] 升级：①大小轮转（超 N 字节换新保留 K 份，追加前在同一把 _lock 窗口内
+    改名——追加与轮转零交叉）；②list 改流式逐行读（deque(maxlen=limit) 只留最新
+    limit 条，全量 read_text 内存尖峰收口，历史跨编号备份可读）；③写失败留痕
+    计数 write_failures（/metrics 渲染 askbi_audit_write_failures_total）——
+    语义零变化：写失败仍向上抛（"同事务"回滚语义由调用方执行，见模块头）。
+    """
+
+    def __init__(self, path: Path | None = None,
+                 rotate_max_bytes: int | None = None, rotate_keep: int | None = None):
         self.path = path or (get_settings().db_abs_path.parent / "audit.jsonl")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()   # 追加原子性：并发管理操作的行不交叉
+        self.rotate_max_bytes = (
+            _ROTATE_MAX_BYTES_DEFAULT if rotate_max_bytes is None else rotate_max_bytes
+        )
+        self.rotate_keep = _ROTATE_KEEP_DEFAULT if rotate_keep is None else rotate_keep
+        self._lock = threading.Lock()   # 追加/轮转原子性：并发管理操作的行不交叉
+        self._write_failures = 0        # [1B7] 写失败留痕（计数后原样上抛）
+
+    @property
+    def write_failures(self) -> int:
+        """审计落盘失败次数（留痕可观测；失败本身仍向上抛，不吞）。"""
+        return self._write_failures
 
     def record(
         self, actor: str, action: str, target_type: str, target_id: str,
@@ -46,23 +70,44 @@ class AuditLog:
             "target_id": target_id,
             "detail": detail or {},
         }
-        with self._lock, self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+        line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
+        with self._lock:
+            try:
+                size = rotate_if_needed(
+                    self.path, self.rotate_max_bytes, len(line), self.rotate_keep)
+                prefix = "\n" if needs_newline_heal(self.path, size) else ""
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(prefix + line)
+            except Exception:
+                # [1B7] 写失败留痕后原样上抛：调用方（task/cache clear 的"同事务"
+                # 翻译）据此回滚业务变更——本类不吞异常，只补观测。
+                self._write_failures += 1
+                raise
         return event
 
     def list(self, limit: int = 100) -> list[dict]:
-        """最新在前（与 /api/tasks 的阅读顺序一致）。"""
-        if not self.path.exists():
-            return []
-        events: list[dict] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                events.append(json.loads(line))
-            except Exception:  # noqa: BLE001, S112  # 损坏行跳过（追加日志的有意容错，与 TaskStore 同策略）
-                continue
-        return list(reversed(events))[:limit]
+        """最新在前（与 /api/tasks 的阅读顺序一致）。
+
+        [1B7] 流式读：跨编号备份（旧→新）+ 活动文件逐行扫，deque(maxlen=limit)
+        只留最新 limit 条后反转——历史全量可读，内存峰值受 limit 约束
+        （曾 read_text 全量进内存）。读在 _lock 窗口内：与追加/轮转互不交叉
+        （Windows 上改名撞上打开中的读句柄会 PermissionError，锁窗口关死）。
+        """
+        events: deque[dict] = deque(maxlen=max(0, limit))
+        with self._lock:
+            files = [*rotated_paths(self.path, self.rotate_keep), self.path]
+            for file in files:
+                if not file.exists():
+                    continue
+                with file.open(encoding="utf-8") as f:
+                    for raw in f:
+                        if not raw.strip():
+                            continue
+                        try:
+                            events.append(json.loads(raw))
+                        except Exception:  # noqa: BLE001, S112  # 损坏行跳过（追加日志的有意容错，与 TaskStore 同策略）
+                            continue
+        return list(reversed(events))
 
 
 _AUDIT: AuditLog | None = None

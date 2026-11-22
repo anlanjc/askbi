@@ -16,7 +16,8 @@ from pathlib import Path
 from ..config import get_settings
 from ..jsonl_rotation import needs_newline_heal, rotate_if_needed, rotated_paths
 
-# ASK-9：内存索引上限——淘汰仅影响常驻查询窗口，JSONL 全量留盘可回放
+# ASK-9：内存索引上限——淘汰仅影响常驻查询窗口，轮转窗口（K=5×10MB）内留盘
+# 可回放，超出窗口按设计淘汰（AB-6b-F4 措辞校准：JSONL 不是"全量留盘"）
 _MAX_IN_MEMORY = 200
 
 # [1B7] JSONL 大小轮转（评审 5.0 AB-3/AB-5 观察项）：超 N 字节换新保留 K 份。
@@ -213,7 +214,8 @@ class TaskStore:
 
     def _evict_if_over(self) -> None:
         """ASK-9 修复（评审 2.0）：内存索引曾只增不减——每任务带全量 events+答案表，
-        长跑 RSS 随请求数线性上涨。上限淘汰仅影响常驻查询窗口，JSONL 全量留盘可回放。"""
+        长跑 RSS 随请求数线性上涨。上限淘汰仅影响常驻查询窗口，轮转窗口（K=5×10MB）
+        内留盘可回放，超出窗口按设计淘汰（AB-6b-F4 措辞校准）。"""
         limit = _MAX_IN_MEMORY
         if len(self._tasks) <= limit:
             return
@@ -290,10 +292,13 @@ class TaskStore:
 
         超限先轮转（.1…K 份编号备份）；现存文件末行缺换行（崩溃撕裂残留）时
         先补 \n 再写——新记录不得与撕裂半行拼行（拼行会随撕裂行被容错吞掉）。
+        轮转阈值按 UTF-8 字节口径（AB-6b-F3：中文行 1 字 = 3 字节，与 stat
+        字节口径一致，不得传字符数）。
         """
         line = json.dumps(t, ensure_ascii=False, default=str) + "\n"
         with self._write_lock:
-            size = rotate_if_needed(self.path, self.rotate_max_bytes, len(line), self.rotate_keep)
+            size = rotate_if_needed(
+                self.path, self.rotate_max_bytes, len(line.encode("utf-8")), self.rotate_keep)
             prefix = "\n" if needs_newline_heal(self.path, size) else ""
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(prefix + line)
@@ -306,6 +311,9 @@ class TaskStore:
         不存在"改了但没记"或"记了但没改"的窗口。
         [1B7] 归档改名挪进写锁窗口：与追加/大小轮转共用 _write_lock，管理面归档
         不再与并发追加在同一文件上赛跑（改名原子性此前靠行级小写入的运气）。
+        AB-6b-F1（评审 6.0）：编号备份 .1..K 一并在同一写锁窗口改名归档
+        （bak-<stamp>-<n> 序列）——此前只归档活动文件，.1..K 留盘，重启 _load
+        按"旧→新"回放复活已清除任务（探针实证 12 建 5 复活）。
         """
         with self._lock, self._write_lock:
             snapshot = dict(self._tasks)
@@ -323,19 +331,36 @@ class TaskStore:
             return info
 
     def _rotate_file(self) -> str:
-        """tasks.jsonl → tasks.jsonl.bak-<时间戳>-<随机>（归档可追溯，改名是原子操作）。"""
-        if not self.path.exists():
-            return ""
+        """tasks.jsonl → tasks.jsonl.bak-<时间戳>-<随机>，编号备份 .1..K →
+        .bak-<stamp>-<n>（AB-6b-F1：一并归档，回放面随 clear 一起撤；归档可追溯，
+        改名是原子操作）。
+
+        返回值保持为活动文件归档名（audit detail 契约逐字零变化）；编号备份
+        归档名由同一 stamp 派生（<活动归档名>-<n>），_restore_file 据此成对恢复。
+        """
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{uuid.uuid4().hex[:6]}"
-        dest = self.path.with_name(f"{self.path.name}.bak-{stamp}")
-        self.path.rename(dest)
-        return dest.name
+        archived_to = ""
+        if self.path.exists():
+            dest = self.path.with_name(f"{self.path.name}.bak-{stamp}")
+            self.path.rename(dest)
+            archived_to = dest.name
+        for i in range(self.rotate_keep, 0, -1):
+            src = self.path.with_name(f"{self.path.name}.{i}")
+            if src.exists():
+                src.rename(self.path.with_name(f"{self.path.name}.bak-{stamp}-{i}"))
+        return archived_to
 
     def _restore_file(self, archived_to: str) -> None:
+        """审计失败回滚：活动文件与编号备份按同一 stamp 成对恢复原位（不留半状态）。"""
         if archived_to:
             dest = self.path.with_name(archived_to)
             if dest.exists():
                 dest.rename(self.path)
+            stamp = archived_to[len(f"{self.path.name}.bak-"):]
+            for i in range(1, self.rotate_keep + 1):
+                src = self.path.with_name(f"{self.path.name}.bak-{stamp}-{i}")
+                if src.exists():
+                    src.rename(self.path.with_name(f"{self.path.name}.{i}"))
 
     def list(self, limit: int = 50) -> list[dict]:
         items = sorted(self._tasks.values(), key=lambda x: x["created_at"], reverse=True)

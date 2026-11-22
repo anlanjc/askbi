@@ -31,7 +31,7 @@ from app.llm.base import (
     TokenStream,
     TokenUsage,
 )
-from app.llm.deepseek import OpenAICompatibleClient, _fallback_usage
+from app.llm.deepseek import OpenAICompatibleClient
 from app.llm.mock import MockLLM
 
 # ---------------- 桩替身：openai SDK 传输层（无网络） ----------------
@@ -206,18 +206,24 @@ async def test_deepseek_stream_aggregates_deltas_and_backfills_usage():
 
 
 async def test_deepseek_stream_usage_fallback_when_stream_carries_none():
-    """全程无 usage chunk → 字符数粗估兜底（记账不中断）。"""
+    """全程无 usage chunk → 字符数粗估兜底（记账不中断）。
+
+    AB-6a-F2：断言改字面数值防同义反复（曾断言 == _fallback_usage(req, ...) 自身，
+    运算符优先级真 bug 永远测不出）——两段各 8 字符 →
+    prompt=(8+8)//4+1=5（修复前 len(system)+len(user)//4+1=8+2+1=11）；completion
+    "abcde" 5 字符 → 5//4+1=2。
+    """
     c = _ds_client()
 
     async def fake_create(**kw):
         return _FakeStream([_FakeChunk(delta="abc"), _FakeChunk(delta="de")])
 
     c._client.chat.completions.create = fake_create
-    req = ChatRequest(node="insight", system="sys", user="usr")
+    req = ChatRequest(node="insight", system="12345678", user="87654321")
     ts = c.chat_stream(req)
     _ = [t async for t in ts]
     resp = ts.as_response()
-    assert resp.usage == _fallback_usage(req, "abcde")
+    assert (resp.usage.prompt_tokens, resp.usage.completion_tokens) == (5, 2)
     assert resp.usage.total > 0
 
 
@@ -323,7 +329,13 @@ def _parse_sse(text: str) -> list[dict]:
 
 
 async def test_sse_stream_delta_frame_sequence(client):
-    """stream=true：start → delta*（node=insight）→ … → final；delta 拼接 == final.narrative。"""
+    """stream=true：start → delta*（node=insight）→ … → final；delta 拼接 == final.narrative。
+
+    AB-6a-F3：拼接等价**仅在不触发 QA 修订时成立**——QA 打回后 insight 重跑会
+    产出第二段 delta，全量拼接 ≠ final.narrative；修订在途时的口径见下一条
+    test_sse_stream_delta_concat_under_qa_revision（按 node_done(insight) 分段后
+    最后一段 == final.narrative）。本用例的确定性 mock 路径不触发修订，等价成立。
+    """
     async with client.stream(
         "POST", "/api/ask",
         json={"question": "上月各品类销售额", "role": "boss", "stream": True},
@@ -351,6 +363,45 @@ async def test_sse_stream_delta_frame_sequence(client):
     assert concat.strip() == final["answer"]["narrative"]
     # 记账诚实：insight 的流式调用同样回填 usage（不因流式丢账）
     assert final["usage"].get("insight", {}).get("completion_tokens", 0) > 0
+
+
+async def test_sse_stream_delta_concat_under_qa_revision(client, monkeypatch):
+    """AB-6a-F3：stream=true + 强制 QA 修订（SLOPPY 消融）下的 delta 拼接契约。
+
+    QA 打回 → insight 重跑 → 同一请求产出**多段** delta，全量拼接 ≠
+    final.narrative（上一条的等价只在不触发修订时成立）。修订在途的口径：
+    按 node_done(insight) 分段后**最后一段**拼接 == final.narrative
+    （finalizer 取 state 末次 narrative = 最后一次 insight 的流式聚合）。
+    """
+    from app.llm import mock as mock_mod
+
+    monkeypatch.setattr(mock_mod, "SLOPPY", True)
+    # 问题必须走下钻链路（为什么 → 变化率事实）——SLOPPY 只在变化率叙事上失真
+    async with client.stream(
+        "POST", "/api/ask",
+        json={"question": "为什么上月美妆品类毛利率下滑了", "role": "boss", "stream": True},
+    ) as resp:
+        text = (await resp.aread()).decode()
+    frames = _parse_sse(text)
+    final = next(f for f in frames if f["type"] == "final")
+    assert final["answer"]["kind"] == "answer"
+    # 修订确实发生了：insight 至少完成两轮（node_done(insight) ≥ 2）
+    insight_dones = [f for f in frames if f["type"] == "node_done" and f["node"] == "insight"]
+    assert len(insight_dones) >= 2, "QA 修订必须让 insight 重跑（≥2 次 node_done）"
+    assert final["answer"]["qa"]["passed"] is False, "前置：本用例必须处于 QA 打回路径"
+    # 按 node_done(insight) 分段：每段 = 两次 node_done(insight) 之间的 delta 串
+    segments: list[list[str]] = [[]]
+    for f in frames:
+        if f["type"] == "delta":
+            segments[-1].append(f["delta"])
+        elif f["type"] == "node_done" and f["node"] == "insight":
+            segments.append([])
+    segments = [s for s in segments if s]  # 空段（node_done 后未再流式）丢弃
+    assert len(segments) >= 2, "修订在途必须产出多段 delta"
+    # 全量拼接 ≠ final.narrative（契约例外实证：拼接等价只在不触发修订时成立）
+    assert "".join(d for s in segments for d in s).strip() != final["answer"]["narrative"]
+    # 正确口径：最后一段 == final.narrative（strip 后）
+    assert "".join(segments[-1]).strip() == final["answer"]["narrative"]
 
 
 async def test_sse_default_request_produces_no_delta_frames(client):

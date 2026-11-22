@@ -581,9 +581,15 @@ async def admin_config(body: AdminConfigRequest, request: Request):
 
 @app.get("/api/admin/audit")
 async def admin_audit_list(request: Request, limit: int = Query(default=100, ge=1, le=1000)):
-    """审计日志只读查询（最新在前）。"""
+    """审计日志只读查询（最新在前）。
+
+    AB-6b-F2（评审 6.0）：跨编号备份 + 活动文件的逐行扫描是同步 CPU 段，曾在
+    事件循环内直接执行（大日志冻结循环，期间所有请求/SSE 被推迟）——移入工作
+    线程执行；_lock 锁窗口整体随线程走（Windows 上读句柄与轮转改名互斥的语义
+    不变，见 app/audit.py::list）。
+    """
     _require_admin(request)
-    return get_audit_log().list(limit=limit)
+    return await asyncio.to_thread(get_audit_log().list, limit)
 
 
 @app.get("/api/schema")

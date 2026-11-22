@@ -1,5 +1,5 @@
 {
-  "note": "what-if 情景模拟评测集（[1B7] 特性车道）：query 金标由 compile_sql(scenario) 生成（构建期自检探针 tests/test_scenario.py::test_scenario_dataset_probe 逐字重现；mock 重答比对跑 runner --dataset scenario）。边界主张：what-if=对已有历史数据按假设系数确定性重算（WHERE 原样、SELECT 乘系数），不是时间外推——sc10~sc12 钉住「假如+未来时间词仍拒答」。",
+  "note": "what-if 情景模拟评测集（[1B7] 特性车道）：query 金标由 compile_sql(scenario) 生成（构建期自检探针 tests/test_scenario.py::test_scenario_dataset_probe 逐字重现；mock 重答比对跑 runner --dataset scenario）。边界主张：what-if=对已有历史数据按假设系数确定性重算（WHERE 原样、SELECT 乘系数），不是时间外推——sc10~sc12 钉住「假如+未来时间词仍拒答」；sc13 钉住「显式未来年月（超出数据覆盖的句面日期）同样拒答」（AB-6a-F4，评审 6.0：未来词表绕不过字面年月）。",
   "items": [
     {
       "id": "sc01",
@@ -69,6 +69,11 @@
       "id": "sc12",
       "kind": "refusal",
       "question": "假如明年销售额翻倍，预计能到多少"
+    },
+    {
+      "id": "sc13",
+      "kind": "refusal",
+      "question": "假如2026年12月销售额提高10%，是多少"
     }
   ]
 }

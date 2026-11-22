@@ -97,6 +97,30 @@ def _stream_chunks(content: str) -> list[str]:
 _VAGUE_METRIC = ["卖得怎么样", "表现怎么样", "情况怎么样", "经营情况", "表现如何", "怎么样"]
 _TIME_VAGUE = ["最近", "近期", "这阵子"]
 
+# AB-6a-F4（评审 6.0）：句面写死的显式年月——未来词表（预测/未来/下个月/…）绕不过
+# "2027年1月""2026年12月"这类字面日期，此前一律 clear → 解析器照答空数据 /
+# what-if 系数重算静默编造。探测三种形态：年-月（带"月"字）、YYYY-MM 连字符、裸年份。
+_EXPLICIT_YM_RE = re.compile(r"(20\d{2})\s*[-年]\s*(\d{1,2})\s*月")
+_EXPLICIT_YMDASH_RE = re.compile(r"(20\d{2})-(\d{1,2})(?!\d)")
+_EXPLICIT_YEAR_RE = re.compile(r"(20\d{2})\s*年")
+
+
+def _mentions_beyond_coverage(q: str, end_month: str) -> bool:
+    """句面显式年月是否超出数据覆盖（spec.end_month）：任一点超出即时间外推。
+
+    年内月超（2026-12 > 2026-09）、跨年（2027-01）、裸超年份（2027年）都算；
+    覆盖内的显式年月不受影响（正常路径零变化）。裸年份 == 覆盖年时不判超出
+    （月份未知，宁缺毋滥只在可证明超出时拒）。
+    """
+    ey, em = (int(x) for x in end_month.split("-"))
+    for m in _EXPLICIT_YM_RE.finditer(q):
+        if 1 <= int(m.group(2)) <= 12 and (int(m.group(1)), int(m.group(2))) > (ey, em):
+            return True
+    for m in _EXPLICIT_YMDASH_RE.finditer(q):
+        if 1 <= int(m.group(2)) <= 12 and (int(m.group(1)), int(m.group(2))) > (ey, em):
+            return True
+    return any(int(m.group(1)) > ey for m in _EXPLICIT_YEAR_RE.finditer(q))
+
 
 def _clarifier(p: dict) -> dict:
     spec = _spec_of(p)
@@ -107,6 +131,14 @@ def _clarifier(p: dict) -> dict:
         return {
             "verdict": "refuse",
             "reason": "数据仅覆盖到 2026-09，无法预测未来。拒答而非编造。",
+            "clarify_question": "", "options": [],
+        }
+    # AB-6a-F4：显式未来年月（词表之外的绕过形态）——句面日期超出数据覆盖即
+    # 拒答时间外推，先于 what-if 判定（假设句式只有落在历史时间语境才可达）
+    if _mentions_beyond_coverage(q, spec.end_month):
+        return {
+            "verdict": "refuse",
+            "reason": f"数据仅覆盖到 {spec.end_month}，无法提供之后的数据。拒答而非编造。",
             "clarify_question": "", "options": [],
         }
     # 常见但未采集的指标：明确拒答（面试高频考点：宁缺毋滥）
@@ -148,7 +180,8 @@ _NUM_CN = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
 # ---------------- what-if 情景解析（[1B7]） ----------------
 #
 # 边界（与 clarifier 拒答词表协同）：预测/未来/下个月/下季度/明年/预计 的拒答在
-# _clarifier 里**先于** what-if 判定——假设句式只有落在历史时间语境才可达 sql_agent。
+# _clarifier 里**先于** what-if 判定；显式未来年月（AB-6a-F4，句面日期超出数据
+# 覆盖）同样先于 what-if 判定——假设句式只有落在历史时间语境才可达 sql_agent。
 # what-if = 假设系数重算历史数据，不识别任何未来时间表达。
 
 _HYPOTHESIS_MARK_RE = re.compile(r"(假如|假设|如果|若是|倘若|要是)")
@@ -160,17 +193,56 @@ _ADJ_PCT_RE = re.compile(
 # 倍率形式：『乘以 N』（乘法语义显式，不猜『翻倍』这类模糊表达——宁缺毋滥）
 _ADJ_MULT_RE = re.compile(r"乘以\s*(\d+(?:\.\d+)?)")
 _UP_WORDS = {"提高", "增长", "增加", "提升", "上涨", "上调"}
+# 系数短语前向回看窗口：紧邻动词的指标别名必须落在此窗内（AB-6a-F1）
+_ADJ_FIELD_LOOKBACK = 12
+# 别名与变化动词之间允许的连接词（"把销售额提高10%"的"把"等）
+_ADJ_FIELD_CONNECTORS = "的了把给再 \t"
 
 
-def _extract_scenario(q: str, metric: str) -> dict | None:
+def _alias_to_metric(spec) -> dict[str, str]:
+    """别名（含指标名）→ 指标id 映射；metric_parse_order 优先序决定同名归属
+    （_detect_metric 与 _extract_scenario 共用，词表单一来源不漂移）。"""
+    order = spec.metric_parse_order or tuple(spec.metrics)
+    alias2id: dict[str, str] = {}
+    for mid in order:
+        m = spec.metrics[mid]
+        for a in [m.name, *m.aliases]:
+            alias2id.setdefault(a.lower(), mid)
+    return alias2id
+
+
+def _coef_field(q: str, verb_start: int, metric: str, alias2id: dict[str, str] | None) -> str:
+    """单条系数的作用域判定（AB-6a-F1）：紧邻动词前的指标别名命中 ≠ 查询指标时
+    如实填被提及指标（compile 层『调整目标≠查询指标』守门 → CompileError 拒答）；
+    别名命中 == 查询指标或紧邻无别名 → 钉查询指标（历史缺省，正常路径零变化）。
+    """
+    if not alias2id:
+        return metric
+    window = q[max(0, verb_start - _ADJ_FIELD_LOOKBACK):verb_start]
+    window = window.rstrip(_ADJ_FIELD_CONNECTORS).lower()
+    for alias in sorted(alias2id, key=len, reverse=True):
+        if window.endswith(alias):
+            return alias2id[alias]
+    return metric
+
+
+def _extract_scenario(q: str, metric: str, spec=None) -> dict | None:
     """假设句式 → scenario DSL：所有可提取的系数复合为 adjustments 列表。
 
-    确定性解析的边界（有意从简）：系数一律作用于当前问题的查询指标——
-    跨指标联动假设（"客流提高对销售额的影响"）不在规则解析能力内，
-    交给 compile 层的『调整目标≠查询指标』守门拒答，绝不猜。
+    系数作用域（AB-6a-F1 修复）：逐系数识别**紧邻变化动词前**的指标别名——
+    - 紧邻别名命中且 ≠ 查询指标（"假如订单量提高10%，销售额是多少"）→
+      field=<被提及指标>，compile 层『调整目标≠查询指标』守门 CompileError
+      → 拒答路径（此前该守门对 mock NL 路径结构性不可达——系数一律钉查询
+      指标，静默产出跨指标错误重算；现跨指标联动假设如实上交，绝不猜）；
+    - 紧邻别名命中且 == 查询指标（"销售额提高10%"直指句式）或紧邻无别名
+      （"假如提高10%，销售额是多少"）→ field=查询指标，解析结果与历史逐字节一致。
+
+    确定性解析的边界（有意从简）：系数间的联动关系（弹性/传导）不在规则解析
+    能力内——多指标各带系数的混合句式同样落进守门拒答，宁缺毋滥。
     """
     if not _HYPOTHESIS_MARK_RE.search(q):
         return None
+    alias2id = _alias_to_metric(spec) if spec is not None else None
     adjs: list[dict] = []
     for m in _ADJ_PCT_RE.finditer(q):
         num = m.group(2) or m.group(3)
@@ -178,11 +250,14 @@ def _extract_scenario(q: str, metric: str) -> dict | None:
             continue
         v = float(num)
         adjs.append({
-            "field": metric, "op": "percent",
+            "field": _coef_field(q, m.start(), metric, alias2id), "op": "percent",
             "value": v if m.group(1) in _UP_WORDS else -v,
         })
     for m in _ADJ_MULT_RE.finditer(q):
-        adjs.append({"field": metric, "op": "multiply", "value": float(m.group(1))})
+        adjs.append({
+            "field": _coef_field(q, m.start(), metric, alias2id),
+            "op": "multiply", "value": float(m.group(1)),
+        })
     return {"adjustments": adjs} if adjs else None
 
 
@@ -202,15 +277,10 @@ def _parser_dim_values(spec) -> dict[str, list[str]]:
 
 def _detect_metric(q: str, spec) -> str | None:
     """别名->指标id 映射，长词优先匹配（保证"毛利率"不被"毛利"截胡）。"""
-    order = spec.metric_parse_order or tuple(spec.metrics)
-    alias2id: dict[str, str] = {}
-    for mid in order:
-        m = spec.metrics[mid]
-        for a in [m.name, *m.aliases]:
-            alias2id.setdefault(a, mid)
+    alias2id = _alias_to_metric(spec)
     ql = q.lower()
     for alias in sorted(alias2id, key=len, reverse=True):
-        if alias.lower() in ql:
+        if alias in ql:
             return alias2id[alias]
     return None
 
@@ -370,7 +440,7 @@ def _parse_question(q: str, spec=None) -> dict:
         "order_by": {"metric": metric, "direction": order_dir}, "limit": limit,
     }
     # what-if：仅当假设词 + 可提取系数同时命中才携带 scenario（键缺省 = 默认行为零变化）
-    scenario = _extract_scenario(q, metric)
+    scenario = _extract_scenario(q, metric, spec)
     if scenario:
         out["scenario"] = scenario
     return out

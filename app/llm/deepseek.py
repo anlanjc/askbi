@@ -191,9 +191,14 @@ def _retry_delay_seconds(err: Exception, attempt: int) -> float:
 
 
 def _fallback_usage(req: ChatRequest, content: str) -> TokenUsage:
-    """OpenAI 兼容服务偶尔不回 usage，用字符数粗估，保证记账不中断。"""
+    """OpenAI 兼容服务偶尔不回 usage，用字符数粗估，保证记账不中断。
+
+    AB-6a-F2（评审 6.0）：prompt 曾写成 len(system) + len(user)//4 + 1——
+    除法只作用在 user 段（运算符优先级真 bug，system 段全额计入）；修正为
+    两段合计后整除（(len(system)+len(user))//4+1），与 completion 口径一致。
+    """
     return TokenUsage(
-        prompt_tokens=len(req.system) + len(req.user) // 4 + 1,
+        prompt_tokens=(len(req.system) + len(req.user)) // 4 + 1,
         completion_tokens=len(content) // 4 + 1,
     )
 

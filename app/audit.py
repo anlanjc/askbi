@@ -10,7 +10,8 @@
   task_store 模块头的权衡），对应实现 = 变更与审计在**同一把锁窗口**内先后落盘，
   审计写失败 → 已执行变更立即回滚（任务清除=归档改名回去、缓存清空=条目恢复、
   配置变更=写回原值）并向客户端返回 500——"改了但没记"/"记了但没改"两个窗口都关死。
-- **只追加**：审计行一经写入不修改不删除；查询端点（GET /api/admin/audit）只读。
+- **只追加**：审计行一经写入不修改不删除；轮转窗口（K=5×10MB）内留盘可回放，
+  超出窗口按设计淘汰（AB-6b-F4 措辞校准）；查询端点（GET /api/admin/audit）只读。
 
 多 worker 注记：JSONL 追加在多进程下行级原子性靠单行小写入；任务清除的归档
 改名假定单 worker 口径（演示/单机部署）——多 worker 管理面属 PRODUCTION_GAP。
@@ -73,8 +74,11 @@ class AuditLog:
         line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
         with self._lock:
             try:
+                # 轮转阈值按 UTF-8 字节口径（AB-6b-F3：中文行 1 字 = 3 字节，
+                # 与 stat 字节口径一致，不得传字符数）
                 size = rotate_if_needed(
-                    self.path, self.rotate_max_bytes, len(line), self.rotate_keep)
+                    self.path, self.rotate_max_bytes,
+                    len(line.encode("utf-8")), self.rotate_keep)
                 prefix = "\n" if needs_newline_heal(self.path, size) else ""
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(prefix + line)
@@ -89,7 +93,8 @@ class AuditLog:
         """最新在前（与 /api/tasks 的阅读顺序一致）。
 
         [1B7] 流式读：跨编号备份（旧→新）+ 活动文件逐行扫，deque(maxlen=limit)
-        只留最新 limit 条后反转——历史全量可读，内存峰值受 limit 约束
+        只留最新 limit 条后反转——轮转窗口（K=5×10MB）内留盘可回放，超出窗口
+        按设计淘汰（AB-6b-F4 措辞校准），内存峰值受 limit 约束
         （曾 read_text 全量进内存）。读在 _lock 窗口内：与追加/轮转互不交叉
         （Windows 上改名撞上打开中的读句柄会 PermissionError，锁窗口关死）。
         """

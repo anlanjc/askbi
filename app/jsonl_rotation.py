@@ -45,7 +45,12 @@ def rotated_paths(path: Path, keep: int) -> list[Path]:
 
 def rotate_if_needed(path: Path, max_bytes: int, incoming: int, keep: int) -> int:
     """追加前调用：当前文件 + 新行超过 max_bytes 则先轮转。返回追加起点语义
-    （0=新文件；>0=现存字节数）。调用方必须持有自己的写锁（本模块不持锁）。"""
+    （0=新文件；>0=现存字节数）。调用方必须持有自己的写锁（本模块不持锁）。
+
+    AB-6b-F3（评审 6.0）：口径契约——max_bytes 与 stat().st_size 同为**UTF-8
+    字节**，incoming 必须传新行的 len(line.encode('utf-8'))（不得传字符数：
+    中文行 1 字 = 3 字节，字符口径阈值虚高近 2/3）。
+    """
     if max_bytes <= 0:
         return 0
     try:

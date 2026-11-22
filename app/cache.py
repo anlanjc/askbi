@@ -42,7 +42,8 @@ from .data.dsl import _END_MONTH, QueryDSL  # 与编译器共用同一时间锚�
 from .data.registry import DatasetSpec, get_spec
 
 # 指纹格式版本：规范化规则本身变化时递增，防止新旧语义混存
-_FINGERPRINT_VERSION = 1
+# （2：[1B7] what-if scenario 参与编译语义——SELECT 层乘假设系数，指纹必须携带）
+_FINGERPRINT_VERSION = 2
 
 # AB-1③：同 key 等待者名额默认上限（构造参数可覆盖；等待者不占线程池，此上限
 # 只防极端惊群——超出者直接 fail-open 自行执行，单飞绝不成为可用性风险）
@@ -143,6 +144,9 @@ def canonical_dsl(dsl: dict | QueryDSL, role: str = "boss", dataset: str = "ecom
             if isinstance(ob, dict) else None
         ),
         "limit": d.get("limit"),
+        # [1B7] what-if：假设系数改变 SELECT 语义（结果 × 系数），必须参与指纹——
+        # 同 DSL 不同系数绝不跨键命中；None 时恒为 None（键新增即全量旧指纹失效）
+        "scenario": d.get("scenario"),
     }
 
 

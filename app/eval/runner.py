@@ -42,6 +42,9 @@ DATASET_ALIASES: dict[str, str | None] = {
     "c": "eval/dataset_c.json",
     # 1B5 踩坑补遗：d 曾漏配——`--dataset d` 报"未知数据集"只能走全路径，顺手补齐
     "d": "eval/dataset_d.json",
+    # [1B7] what-if 情景集：假设系数金标=compile_sql(scenario) 生成（构建期自检探针
+    # 在 tests/test_scenario.py），拒答边界 3 条钉住"假如+未来时间词仍拒答"
+    "scenario": "eval/dataset_scenario.json",
 }
 
 
@@ -278,7 +281,7 @@ async def main():
     ap.add_argument("--only", choices=["query", "refusal", "clarify", "drill"], default=None)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--dataset", type=str, default=None,
-                    help="评测集：具名别名（v1/v2/v2_140/v3/v4/b/c/d）或路径（相对项目根或绝对），缺省 v1 回归集")
+                    help="评测集：具名别名（v1/v2/v2_140/v3/v4/b/c/d/scenario）或路径（相对项目根或绝对），缺省 v1 回归集")
     ap.add_argument("--split", type=str, default=None,
                     help="只跑标记 split 的条目（如 holdout），缺省全部")
     args = ap.parse_args()

@@ -145,6 +145,46 @@ def _clarifier(p: dict) -> dict:
 
 _NUM_CN = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "十二": 12}
 
+# ---------------- what-if 情景解析（[1B7]） ----------------
+#
+# 边界（与 clarifier 拒答词表协同）：预测/未来/下个月/下季度/明年/预计 的拒答在
+# _clarifier 里**先于** what-if 判定——假设句式只有落在历史时间语境才可达 sql_agent。
+# what-if = 假设系数重算历史数据，不识别任何未来时间表达。
+
+_HYPOTHESIS_MARK_RE = re.compile(r"(假如|假设|如果|若是|倘若|要是)")
+# 变化动词 + 百分比：『提高/增长/… N%』『提高百分之 N』（方向由动词极性决定）
+_ADJ_PCT_RE = re.compile(
+    r"(提高|增长|增加|提升|上涨|上调|降低|下降|减少|下跌|下滑|下调)"
+    r"\s*了?\s*(?:百分之\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*%)"
+)
+# 倍率形式：『乘以 N』（乘法语义显式，不猜『翻倍』这类模糊表达——宁缺毋滥）
+_ADJ_MULT_RE = re.compile(r"乘以\s*(\d+(?:\.\d+)?)")
+_UP_WORDS = {"提高", "增长", "增加", "提升", "上涨", "上调"}
+
+
+def _extract_scenario(q: str, metric: str) -> dict | None:
+    """假设句式 → scenario DSL：所有可提取的系数复合为 adjustments 列表。
+
+    确定性解析的边界（有意从简）：系数一律作用于当前问题的查询指标——
+    跨指标联动假设（"客流提高对销售额的影响"）不在规则解析能力内，
+    交给 compile 层的『调整目标≠查询指标』守门拒答，绝不猜。
+    """
+    if not _HYPOTHESIS_MARK_RE.search(q):
+        return None
+    adjs: list[dict] = []
+    for m in _ADJ_PCT_RE.finditer(q):
+        num = m.group(2) or m.group(3)
+        if num is None:
+            continue
+        v = float(num)
+        adjs.append({
+            "field": metric, "op": "percent",
+            "value": v if m.group(1) in _UP_WORDS else -v,
+        })
+    for m in _ADJ_MULT_RE.finditer(q):
+        adjs.append({"field": metric, "op": "multiply", "value": float(m.group(1))})
+    return {"adjustments": adjs} if adjs else None
+
 
 def _metric_aliases(spec) -> list[list[str]]:
     out = []
@@ -329,6 +369,10 @@ def _parse_question(q: str, spec=None) -> dict:
         "filters": filters, "time": time,
         "order_by": {"metric": metric, "direction": order_dir}, "limit": limit,
     }
+    # what-if：仅当假设词 + 可提取系数同时命中才携带 scenario（键缺省 = 默认行为零变化）
+    scenario = _extract_scenario(q, metric)
+    if scenario:
+        out["scenario"] = scenario
     return out
 
 

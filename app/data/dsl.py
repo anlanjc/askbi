@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from .metrics import METRICS
 from .registry import DEFAULT_SPEC, DatasetSpec
@@ -110,6 +110,75 @@ class OrderBy(BaseModel):
     direction: Literal["asc", "desc"] = "desc"
 
 
+# ---------------- what-if 情景模拟（[1B7] 特性车道） ----------------
+#
+# 定位边界：what-if ≠ 预测。预测 = 时间外推（数据不可达 → 拒答语义保留）；
+# what-if = 对**已有历史数据**做"假设参数下的确定性重算"——WHERE（历史数据）
+# 原样不动，仅 SELECT 层对目标指标乘假设系数。因此 scenario 是可选字段，
+# 缺省 None 时编译输出与无该字段时逐字节一致（默认行为零变化）。
+
+# 情景调整条数上界（对齐 MAX_FILTERS 的 DoS 收口思路：客户端直达面必须有界）
+MAX_ADJUSTMENTS = 4
+
+
+class ScenarioAdjustment(BaseModel):
+    """单条假设调整：对目标指标乘一个确定性系数。
+
+    op=multiply：value 为倍率，0 < value <= 10（负值/零/超界拒绝——
+    负倍率语义混乱且宁可拒答也不猜）；
+    op=percent：value 为百分比变化（+10 表示 ×1.1），-100 < value <= 900
+    （等价倍率落在 (0, 10] 内；-100 意味清零、更低意味着翻转，均拒）。
+    """
+
+    field: str
+    op: Literal["multiply", "percent"] = "percent"
+    value: float
+
+    @field_validator("field")
+    @classmethod
+    def _check_field(cls, v: str, info: ValidationInfo) -> str:
+        metrics, _dims, _ff = _whitelists(info)
+        if v not in metrics:
+            raise ValueError(f"未知情景调整指标: {v}，可用: {list(metrics)}")
+        return v
+
+    @model_validator(mode="after")
+    def _check_value_range(self) -> ScenarioAdjustment:
+        # 系数范围按 op 分域（NaN/inf 落在比较区间外自然被拒）；负值/清零拒绝——
+        # 假设系数必须保持"正的重算"语义，宁可拒答也不猜负倍率/翻转的意图
+        if self.op == "multiply":
+            if not (0 < self.value <= 10):
+                raise ValueError(f"multiply 倍率必须在 (0, 10] 内，收到: {self.value}")
+        else:
+            if not (-100 < self.value <= 900):
+                raise ValueError(f"percent 变化必须在 (-100, 900] 内（等价倍率 (0, 10]），收到: {self.value}")
+        return self
+
+    def multiplier(self) -> float:
+        return self.value if self.op == "multiply" else 1 + self.value / 100
+
+
+class ScenarioSpec(BaseModel):
+    """假设参数集：多条调整对同一目标指标复合（系数按序连乘，SQL 可读可审计）。"""
+
+    adjustments: list[ScenarioAdjustment] = Field(min_length=1, max_length=MAX_ADJUSTMENTS)
+
+    def factor_sql(self) -> str:
+        """连乘系数的 SQL 表达（逐项格式化，不做浮点预合并——保留可审计形态）。"""
+        return " * ".join(repr(m.multiplier()) for m in self.adjustments)
+
+    def describe(self, metric_name: str) -> str:
+        """人类可读假设说明（进口径与前端徽章）：如『销售额+10%×销售额−5%』。"""
+        parts = []
+        for a in self.adjustments:
+            if a.op == "multiply":
+                parts.append(f"{metric_name}×{a.value!r}")
+            else:
+                sign = "+" if a.value >= 0 else "−"
+                parts.append(f"{metric_name}{sign}{abs(a.value):g}%")
+        return "×".join(parts)
+
+
 class QueryDSL(BaseModel):
     intent: Literal["aggregate", "breakdown", "topn", "trend", "compare"] = "aggregate"
     metric: str
@@ -119,6 +188,8 @@ class QueryDSL(BaseModel):
     time: TimeRange = Field(default_factory=TimeRange)
     order_by: OrderBy | None = None
     limit: int | None = None
+    # what-if 情景模拟（可选）：None = 普通查询，编译行为与历史版本逐字节一致
+    scenario: ScenarioSpec | None = None
 
     @field_validator("metric")
     @classmethod
@@ -186,8 +257,21 @@ def compile_sql(dsl: QueryDSL, role: str = "boss", spec: DatasetSpec | None = No
             raise CompileError(f"未知维度: {d}（数据集 {spec.name} 不支持）")
         return expr
 
-    # 维度列在前，指标值在后
-    selects = [f"{_dim(d)} AS {d}" for d in dsl.dimensions] + [f"{metric.expr} AS value"]
+    # 情景一致性守门（宁缺毋滥）：假设系数必须落在被查询指标上——
+    # 调整目标 ≠ 查询指标时系数没有语义落点（如"调订单量系数却查销售额"），拒编译
+    if dsl.scenario is not None:
+        for a in dsl.scenario.adjustments:
+            if a.field != dsl.metric:
+                raise CompileError(
+                    f"情景调整目标 {a.field} 与查询指标 {dsl.metric} 不一致（假设系数必须作用于被查询指标）"
+                )
+
+    # 维度列在前，指标值在后；scenario 存在时仅在 SELECT 层乘假设系数
+    # （WHERE 历史数据原样——what-if 是假设参数重算，不改数据范围）
+    value_expr = metric.expr
+    if dsl.scenario is not None:
+        value_expr = f"({metric.expr}) * {dsl.scenario.factor_sql()}"
+    selects = [f"{_dim(d)} AS {d}" for d in dsl.dimensions] + [f"{value_expr} AS value"]
     group_by = [_dim(d) for d in dsl.dimensions]
 
     conds: list[str] = []
@@ -220,9 +304,10 @@ def compile_sql(dsl: QueryDSL, role: str = "boss", spec: DatasetSpec | None = No
     limit = min(dsl.limit or 100, MAX_LIMIT)
     sql += f"\nLIMIT {limit}"
 
-    caliber = f"指标口径｜{metric.name}：{metric.caliber}" + (
-        f"；权限范围：{'+'.join(scope)}（角色 {role}）" if scope else ""
-    )
+    caliber = f"指标口径｜{metric.name}：{metric.caliber}"
+    if dsl.scenario is not None:
+        caliber += f"；情景假设：{dsl.scenario.describe(metric.name)}（假设系数重算历史数据，非预测）"
+    caliber += f"；权限范围：{'+'.join(scope)}（角色 {role}）" if scope else ""
     return sql, caliber
 
 

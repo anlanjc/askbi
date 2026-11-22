@@ -216,6 +216,17 @@ function renderAnswer(a, q) {
       <span class="badge ${b.truncated || b.degraded ? "warn" : "ok"}">数据完整度 ${b.truncated ? "截断" : "完整"}</span>
       <span class="badge">耗时 ${b.elapsed_ms ?? "-"} ms</span></div>`;
   }
+  // [1B7] what-if 情景说明徽章：假设参数与系数随答案显式呈现（结果可解释性）——
+  // what-if 是"假设系数重算历史数据"而非预测，徽章防止把情景结果误读为未来真值
+  if (a.scenario) {
+    const s = a.scenario;
+    const items = (s.adjustments || []).map(x => {
+      if (x.op === "multiply") return `${esc(x.name || x.field)} ×${x.value}`;
+      return `${esc(x.name || x.field)} ${x.value >= 0 ? "+" : "−"}${Math.abs(x.value)}%`;
+    }).join("，");
+    html += `<div style="margin-top:6px">
+      <span class="badge warn" title="${esc(s.note || "情景模拟：基于历史数据按假设系数重算（假设参数，非预测）")}">情景假设：${items || "（无假设参数）"}</span></div>`;
+  }
   ANSWERS.push({ q: q || "", a: a });
   html += `<div style="margin-top:8px"><button onclick="downloadCsv(${ANSWERS.length - 1})">⬇ 导出 CSV</button>
     <button onclick="sendFeedback(${ANSWERS.length - 1}, 'up', this)">👍</button>

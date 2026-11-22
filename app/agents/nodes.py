@@ -153,14 +153,21 @@ async def clarifier_node(state: GraphState) -> dict:
         "1) clear：指标与时间范围都可确定，可直接查询；\n"
         "2) clarify：关键信息歧义（如指标未指明），需反问，给出 2-4 个候选项；\n"
         "3) refuse：属于以下任一情形——\n"
-        "   a) 预测未来（预测/预计/未来/下个月/下季度/明年 等）；\n"
+        "   a) 预测未来/时间外推（预测/预计/未来/下个月/下季度/明年 等）——边界："
+        "『假如未来/下个月…会怎样』问的是未来，同样属时间外推，拒答；\n"
         "   b) 所问指标在数据集中不存在（满意度/复购率/留存/评分/投诉/物流/库存 等）"
         "——宁可拒答也不编造或反问；\n"
         "   c) 不是数据查询的动作类请求（写/生成/翻译/推荐/评价/总结报告 等）；\n"
         "   d) 涉及数据集完全不存在的业务域（竞品/员工/财务凭证 等）。\n"
-        "判定顺序：先过 refuse 四类，再判 clarify，最后 clear；介于两者之间时倾向 refuse（宁缺毋滥）。\n"
-        "示例：「预计最近的销售趋势」→refuse(a)；「客户满意度怎么样」→refuse(b)；"
-        "「写一段上月销售总结」→refuse(c)；「哪个渠道比较好」→clarify；「上月华南毛利率」→clear。\n"
+        "what-if 边界约定：『假如/假设 某条件 提高/降低 N%』是对**已有历史数据**的假设"
+        "参数重算（不是预测）——只要不含未来时间词就属于 clear；"
+        "只含历史时间（上月/最近N个月）+ 假设系数 → clear。\n"
+        "判定顺序：先过 refuse 四类（预测类优先于 what-if），再判 clarify，最后 clear；"
+        "介于两者之间时倾向 refuse（宁缺毋滥）。\n"
+        "示例：「预计最近的销售趋势」→refuse(a)；「假如下个月销售额提高10%」→refuse(a，时间外推)；"
+        "「假如销售额提高10%，总销售额是多少」→clear(what-if 重算历史数据)；"
+        "「客户满意度怎么样」→refuse(b)；「写一段上月销售总结」→refuse(c)；"
+        "「哪个渠道比较好」→clarify；「上月华南毛利率」→clear。\n"
         "重要约定：相对时间（上月/本月/最近N个月）以数据截止月 2026-09 为基准，"
         "属于 clear，绝不为相对时间反问；只对『指标不明』反问。\n"
         '严格返回 JSON: {"verdict":"clear|clarify|refuse","reason":"...","clarify_question":"...","options":["..."]}'
@@ -224,12 +231,17 @@ async def sql_agent_node(state: GraphState) -> dict:
         "- limit 约定：仅在用户明确说『前N/TopN』时设置；『哪个X最…』『最高的X』『排名』"
         "都不设 limit——返回全部成员并按 order_by 排序，由排序表达意图。\n"
         "- 『哪个X最…』为 topn 且 dimensions 含 X；『趋势』dimensions 含 month。\n"
+        "- what-if 情景假设（『假如/假设…提高/降低 N%』且不含未来时间词）：在 scenario 字段"
+        "承载假设参数 {\"scenario\":{\"adjustments\":[{\"field\":\"<被查询指标id>\","
+        "\"op\":\"percent|multiply\",\"value\":<百分比变化或倍率>}]}}——"
+        "调整目标必须等于查询指标（percent: +10 表示 ×1.1；multiply: 直接给倍率）；"
+        "含未来时间词的假设（假如未来/下个月）是时间外推，返回 error 拒答而非 scenario。\n"
         "- 非分析请求/数据集不存在的维度值，返回 {\"error\": \"...\"} 说明原因。\n"
         f"{schema_prompt(spec)}\n{metrics_prompt(spec)}\n"
         '返回 DSL JSON：{"intent":"aggregate|breakdown|topn|trend|compare","metric":"id",'
         '"dimensions":[],"filters":[{"field":"","op":"=","value":""}],'
         '"time":{"mode":"all|last_n_months|between","n":1,"start":"","end":""},'
-        '"order_by":{"metric":"id","direction":"desc"},"limit":5}'
+        '"order_by":{"metric":"id","direction":"desc"},"limit":5,"scenario":null}'
     )
     payload = {
         "question": state["question"],
@@ -706,10 +718,34 @@ def finalizer_node(state: GraphState) -> dict:
                 "degraded": bool(state.get("sql_error")),
             },
         }
+        # [1B7] what-if：情景说明徽章（假设参数可解释性）——仅 scenario 查询携带
+        if dsl.get("scenario"):
+            answer["scenario"] = _scenario_badge(dsl["scenario"], spec)
     return {
         "answer": answer,
         "status": "done",
         "events": _merge_events(state, _event(state, "finalizer", "answer_kind", {"kind": answer["kind"]})),
+    }
+
+
+def _scenario_badge(scenario: dict, spec) -> dict:
+    """what-if 情景徽章（[1B7]）：假设参数与系数随答案显式呈现——结果可解释性。
+
+    what-if 是"假设参数下的确定性重算"而非预测，徽章把这一性质说清楚，
+    避免用户把情景结果误读为对未来真实值的判断。
+    """
+    adjs = []
+    for a in scenario.get("adjustments") or []:
+        m = spec.metrics.get(a.get("field"))
+        adjs.append({
+            "field": a.get("field"),
+            "name": m.name if m else a.get("field"),
+            "op": a.get("op"),
+            "value": a.get("value"),
+        })
+    return {
+        "adjustments": adjs,
+        "note": "情景模拟：基于历史数据按假设系数重算（假设参数，非预测）",
     }
 
 

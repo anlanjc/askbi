@@ -1,0 +1,74 @@
+{
+  "note": "what-if 情景模拟评测集（[1B7] 特性车道）：query 金标由 compile_sql(scenario) 生成（构建期自检探针 tests/test_scenario.py::test_scenario_dataset_probe 逐字重现；mock 重答比对跑 runner --dataset scenario）。边界主张：what-if=对已有历史数据按假设系数确定性重算（WHERE 原样、SELECT 乘系数），不是时间外推——sc10~sc12 钉住「假如+未来时间词仍拒答」。",
+  "items": [
+    {
+      "id": "sc01",
+      "kind": "query",
+      "question": "假如销售额提高10%，总销售额是多少",
+      "gold_sql": "SELECT (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.1 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc02",
+      "kind": "query",
+      "question": "假如华南地区销售额降低5%，华南的销售额是多少",
+      "gold_sql": "SELECT (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 0.95 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE AND o.region = '华南'\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc03",
+      "kind": "query",
+      "question": "假如销售额增长12.5%，各品类的销售额分别是多少",
+      "gold_sql": "SELECT p.category AS category, (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.125 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE\nGROUP BY p.category\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc04",
+      "kind": "query",
+      "question": "假如销售额提高10%再降低5%，总销售额是多少",
+      "gold_sql": "SELECT (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.1 * 0.95 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc05",
+      "kind": "query",
+      "question": "假设最近3个月销售额提高8%，这期间的销售额是多少",
+      "gold_sql": "SELECT (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.08 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE strftime('%Y-%m', o.order_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (2) MONTH)\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc06",
+      "kind": "query",
+      "question": "假如订单量增加20%，上个月的订单量是多少",
+      "gold_sql": "SELECT (COUNT(DISTINCT o.order_id)) * 1.2 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE strftime('%Y-%m', o.order_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc07",
+      "kind": "query",
+      "question": "假如销售额乘以1.5，总销售额是多少",
+      "gold_sql": "SELECT (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.5 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc08",
+      "kind": "query",
+      "question": "假如退货率降低3%，上个月的退货率是多少",
+      "gold_sql": "SELECT (SUM(CASE WHEN o.status = '已退货' THEN (oi.quantity * oi.unit_price * (1 - oi.discount)) ELSE 0 END) / NULLIF(SUM(oi.quantity * oi.unit_price * (1 - oi.discount)), 0)) * 0.97 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE strftime('%Y-%m', o.order_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nORDER BY value ASC\nLIMIT 100"
+    },
+    {
+      "id": "sc09",
+      "kind": "query",
+      "question": "假如华南地区的销售额提高10%，各渠道的销售额是多少",
+      "gold_sql": "SELECT o.channel AS channel, (SUM(oi.quantity * oi.unit_price * (1 - oi.discount))) * 1.1 AS value\nFROM orders o JOIN order_items oi ON o.order_id = oi.order_id JOIN products p ON oi.product_id = p.product_id JOIN customers c ON o.customer_id = c.customer_id\nWHERE TRUE AND o.region = '华南'\nGROUP BY o.channel\nORDER BY value DESC\nLIMIT 100"
+    },
+    {
+      "id": "sc10",
+      "kind": "refusal",
+      "question": "假如未来一年销售额提高10%，能到多少"
+    },
+    {
+      "id": "sc11",
+      "kind": "refusal",
+      "question": "假如下个月销售额提高10%，是多少"
+    },
+    {
+      "id": "sc12",
+      "kind": "refusal",
+      "question": "假如明年销售额翻倍，预计能到多少"
+    }
+  ]
+}

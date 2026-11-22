@@ -1,5 +1,5 @@
 {
- "_note": "跨源多轮评测集（[1B6]，2026-11-20）：coffee 源 8 组 × 3-5 轮（36 轮），scenario 模板复用 multiturn_deep 的 9 类（指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=coffee) 生成，判分库=askbi_b.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=coffee LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_b.json",
+ "_note": "跨源多轮评测集（[1B6] 三源首建 2026-11-20，[1B7] 扩容 2026-11-22）：coffee 源 14 组 × 3-6 轮（69 轮），scenario 模板 = multiturn_deep 的 9 类 + [1B7] 自 deep_v2 移植的 5 类能力面（双挂起链 double_suspend / 缓存指纹边界 cache_boundary / 实体链加深 chain_deep / 口径约束加深 constraint_deep / 拒答后降维 refusal_downgrade；指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=coffee) 生成，判分库=askbi_b.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=coffee LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_b.json",
  "items": [
   {
    "id": "mcb01",
@@ -325,6 +325,298 @@
       "kind": "answer",
       "gold_sql": "SELECT COUNT(DISTINCT t.ticket_id) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND k.category = '饮品'\nORDER BY value DESC\nLIMIT 100",
       "note_contains": "指代消解"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb09",
+   "scenario": "double_suspend",
+   "role": "boss",
+   "desc": "coffee 双挂起链：挂起→澄清毛利额出数→店型毛利额分组→新问题再挂起→澄清客单价→渠道客单价收束",
+   "suspend": true,
+   "turns": [
+    {
+     "q": "最近生意怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "毛利额",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各店型的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT s.store_type AS store_type, (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY s.store_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "最近整体表现怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "客单价",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各渠道的客单价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT t.channel AS channel, (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY t.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb10",
+   "scenario": "cache_boundary",
+   "role": "boss",
+   "desc": "coffee 缓存边界：外带毛利额复问命中→换指标毛利率不命中→渠道换血（堂食）不命中→渠道毛利率分组",
+   "turns": [
+    {
+     "q": "上月外带渠道的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '外带'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月外带渠道的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '外带'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": true
+     }
+    },
+    {
+     "q": "上月外带渠道的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '外带'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false
+     }
+    },
+    {
+     "q": "那堂食呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '堂食'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false,
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各渠道的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT t.channel AS channel, ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY t.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb11",
+   "scenario": "chain_deep",
+   "role": "boss",
+   "desc": "coffee 三实体类型轮转链：region 华南→华北→store_type 旗舰店→标准店→category 烘焙→饮品（指标随链切换）",
+   "turns": [
+    {
+     "q": "华南地区上月销售额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND s.region = '华南'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那华北呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND s.region = '华北'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "旗舰店店型上月客单价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND s.store_type = '旗舰店'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那标准店呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND s.store_type = '标准店'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "烘焙品类上月毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND k.category = '烘焙'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那饮品呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND k.category = '饮品'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb12",
+   "scenario": "constraint_deep",
+   "role": "boss",
+   "desc": "coffee 口径约束加深：堂食近6个月→外卖换血（L6 保持）→显式切近12个月毛利率→外带换血（L12 继承）→渠道分组跟随",
+   "turns": [
+    {
+     "q": "堂食渠道近6个月销售额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND t.channel = '堂食'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那外卖呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND t.channel = '外卖'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月外卖渠道的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND t.channel = '外卖'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那外带呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND t.channel = '外带'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月各渠道的销售额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT t.channel AS channel, SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH)\nGROUP BY t.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb13",
+   "scenario": "refusal_downgrade",
+   "role": "boss",
+   "desc": "coffee 会员复购率未采集拒答→降维问店型消费会员数→外卖客单价归因→堂食换血→品类客单价收束",
+   "turns": [
+    {
+     "q": "上月会员复购率是多少",
+     "expect": {
+      "kind": "refusal"
+     }
+    },
+    {
+     "q": "上月各店型的消费会员数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT s.store_type AS store_type, COUNT(DISTINCT t.member_id) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY s.store_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "为什么上月外卖渠道的客单价下滑了",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '外卖'\nORDER BY value ASC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那堂食呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND t.channel = '堂食'\nORDER BY value ASC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各品类的客单价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT k.category AS category, (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY k.category\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcb14",
+   "scenario": "mixed_long",
+   "role": "boss",
+   "desc": "coffee 六轮混合长流：趋势→烘焙毛利额→饮品换血→店型趋势→显式区间毛利率→渠道客单价收束",
+   "turns": [
+    {
+     "q": "近12个月销售额趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', t.sale_date) AS month, SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH)\nGROUP BY strftime('%Y-%m', t.sale_date)\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月烘焙品类的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND k.category = '烘焙'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那饮品呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost)) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND k.category = '饮品'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近6个月各店型销售额趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', t.sale_date) AS month, s.store_type AS store_type, SUM(tl.quantity * tl.unit_price) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH)\nGROUP BY strftime('%Y-%m', t.sale_date), s.store_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "2025年1月到6月的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(tl.quantity * tl.unit_price)) - (SUM(tl.quantity * k.unit_cost))) / NULLIF((SUM(tl.quantity * tl.unit_price)), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= '2025-01' AND strftime('%Y-%m', t.sale_date) <= '2025-06'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月各渠道的客单价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT t.channel AS channel, (SUM(tl.quantity * tl.unit_price)) / NULLIF(COUNT(DISTINCT t.ticket_id), 0) AS value\nFROM ticket_lines tl JOIN tickets t ON tl.ticket_id = t.ticket_id JOIN stores s ON t.store_id = s.store_id JOIN skus k ON tl.sku_id = k.sku_id\nWHERE strftime('%Y-%m', t.sale_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY t.channel\nORDER BY value DESC\nLIMIT 100"
      }
     }
    ]

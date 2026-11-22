@@ -1,4 +1,5 @@
-"""构建跨源多轮评测集（[1B6]）：eval/multiturn_cross_b/_c/_d.json —— coffee/saas/hotel 三源各 7-8 组 × 3-5 轮。
+"""构建跨源多轮评测集（[1B6] 首建 22 组，[1B7] 扩容 40 组）：eval/multiturn_cross_b/_c/_d.json
+—— coffee 14 组 / saas 13 组 / hotel 13 组，各 3-6 轮。
 
 与 scripts/build_multiturn_deep.py（ecommerce 单源长对话金标，95 轮冻结）的分工：
 deep 验证的是"默认源上的多轮能力"，本脚本把 deep 的 9 类 scenario 模板与四重
@@ -10,6 +11,14 @@ deep 验证的是"默认源上的多轮能力"，本脚本把 deep 的 9 类 sce
   "那度假呢"随 hotel_type 词表（商务/度假/精品）——1B5 收口后这些消解应正确；
 - 金标一律 compile_sql(role, spec=X) 生成（ROLE_SCOPES 三源共享：boss/south/north
   随源编译注入 region scope）；角色金标即"同一组织角色跨数据源的口径收窄"。
+
+[1B7] 扩容（coffee mcb09..mcb14 / saas mcc08..mcc13 / hotel mcd08..mcd13，各 +6 组）：
+自 deep_v2（multiturn_deep_v2 的 9 类新能力面）移植 5 类跨源——double_suspend
+（双挂起链，同 thread 两次 interrupt）/ cache_boundary（缓存指纹边界，命中/不命中
+双向钉死）/ chain_deep（三实体类型轮转链）/ constraint_deep（L6→L12 窗口切换继承）/
+refusal_downgrade（拒答后降维追问）；另 mixed_long 加长位（5-6 轮长链）。
+三文件为 1B6 新建、未冻结：重生成允许，但现存 22 组序列化字节块**逐字节保留**
+（程序化断言，新增组只许尾部追加），三文件合计组数断言 40。
 
 自检四重（与 deep 同口径，逐点 spec 化——deep 硬编码 ecommerce 的位置逐一对账）：
 1. 逐轮模拟 runner 接线（本进程临时切 settings.dataset → resolve_followup 词表随
@@ -23,12 +32,13 @@ deep 验证的是"默认源上的多轮能力"，本脚本把 deep 的 9 类 sce
    指标别名随 spec）；suspend 轮断言 verdict=clarify（挂起由 clarify 触发）；
    merged_contains 轮按 clarify_suspend_node 合并规则构造合并问题后同样探针；
 3. note_contains 期望与 resolver 实际产出逐条核对（指代消解/保守回退两形态）；
-4. from_cache=true 的轮断言与同组早前轮 DSL 指纹相等——指纹按 spec 计算
-   （fingerprint(dsl, role, dataset=spec.name)：dataset 显式参与，跨源绝不串键）。
+4. from_cache 双向指纹钉死（[1B7] 升级为 deep_v2 口径）：True 的轮同组早前必须存在
+   同「指纹×role」answer 轮；False 的轮必须不存在——指纹取自有效问题 mock 解析结果
+   （fingerprint(mock_dsl, role, dataset=spec.name)：dataset 显式参与，跨源绝不串键）。
 
 用法（项目根，须用 askbi/.venv/Scripts/python.exe）：
-    python scripts/build_multiturn_cross_source.py            # 构建 + 自检，写三个文件
-    python scripts/build_multiturn_cross_source.py --check    # 只自检不写盘
+    python scripts/build_multiturn_cross_source.py            # 构建 + 自检，重生成三文件（现存 22 组字节零漂移）
+    python scripts/build_multiturn_cross_source.py --check    # 只自检（含冻结前缀断言）不写盘
 
 预期跑分命令（主会话执行，本脚本不跑全量评测）：
     DATASET=coffee LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_b.json
@@ -40,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from contextlib import contextmanager
@@ -65,11 +76,22 @@ TARGETS = {
     "hotel": ROOT / "eval" / "multiturn_cross_d.json",
 }
 
-# deep 的 9 类 scenario 模板（三源覆盖并集必须齐）
+# deep 的 9 类 scenario 模板 + [1B7] 自 deep_v2 移植的 5 类新能力面（三源覆盖并集必须齐）
 SCENARIOS = (
     "resolve_chain", "constraint_keep", "clarify_then_drill", "topic_switch",
     "topic_switch_cache", "role_mixed", "refusal_mixed", "clarify_mixed", "mixed_long",
+    # [1B7] deep_v2 九类能力面移植跨源：双挂起链 / 缓存指纹边界 / 实体链加深 /
+    # 口径约束加深 / 拒答后降维
+    "double_suspend", "cache_boundary", "chain_deep", "constraint_deep", "refusal_downgrade",
 )
+
+# 轮数边界（[1B7] 扩容：长链/双挂起链/三实体轮转链 5-6 轮；其余维持 3-5）
+TURN_BOUNDS: dict[str, tuple[int, int]] = {
+    "double_suspend": (5, 6),
+    "mixed_long": (4, 6),
+    "chain_deep": (4, 6),
+    "_default": (3, 5),
+}
 
 
 def dsl(
@@ -219,6 +241,87 @@ ITEMS_CB: list[dict] = [
             T("那饮品呢", dsl=dsl("order_count", filters=[("category", "饮品")], time=L1), note=_NOTE_RESOLVED),
         ],
     },
+    # ================= [1B7] 扩容（deep_v2 能力面移植，mcb09..mcb14） =================
+    # ---- double_suspend（双挂起链：同 thread 两次 interrupt，deep_v2 md28-30 移植） ----
+    {
+        "id": "mcb09", "scenario": "double_suspend", "role": "boss", "suspend": True,
+        "desc": "coffee 双挂起链：挂起→澄清毛利额出数→店型毛利额分组→新问题再挂起→澄清客单价→渠道客单价收束",
+        "turns": [
+            T("最近生意怎么样", kind="suspend"),
+            T("毛利额", kind="answer", resume=True, merged=True, dsl=dsl("gross_margin")),
+            T("上月各店型的毛利额", dsl=dsl("gross_margin", dims=["store_type"], time=L1)),
+            T("最近整体表现怎么样", kind="suspend"),
+            T("客单价", kind="answer", resume=True, merged=True, dsl=dsl("avg_order_value")),
+            T("上月各渠道的客单价", dsl=dsl("avg_order_value", dims=["channel"], time=L1)),
+        ],
+    },
+    # ---- cache_boundary（缓存指纹边界：命中/不命中双向钉死，deep_v2 md31-34 移植） ----
+    {
+        "id": "mcb10", "scenario": "cache_boundary", "role": "boss",
+        "desc": "coffee 缓存边界：外带毛利额复问命中→换指标毛利率不命中→渠道换血（堂食）不命中→渠道毛利率分组",
+        "turns": [
+            T("上月外带渠道的毛利额", dsl=dsl("gross_margin", filters=[("channel", "外带")], time=L1)),
+            T("上月外带渠道的毛利额", dsl=dsl("gross_margin", filters=[("channel", "外带")], time=L1),
+              from_cache=True),
+            T("上月外带渠道的毛利率", dsl=dsl("gross_margin_rate", filters=[("channel", "外带")], time=L1),
+              from_cache=False),
+            T("那堂食呢", dsl=dsl("gross_margin_rate", filters=[("channel", "堂食")], time=L1),
+              from_cache=False, note=_NOTE_RESOLVED),
+            T("上月各渠道的毛利率", dsl=dsl("gross_margin_rate", dims=["channel"], time=L1)),
+        ],
+    },
+    # ---- chain_deep（三类型轮转实体链，deep_v2 md43-50 移植） ----
+    {
+        "id": "mcb11", "scenario": "chain_deep", "role": "boss",
+        "desc": "coffee 三实体类型轮转链：region 华南→华北→store_type 旗舰店→标准店→category 烘焙→饮品（指标随链切换）",
+        "turns": [
+            T("华南地区上月销售额", dsl=dsl("revenue", filters=[("region", "华南")], time=L1)),
+            T("那华北呢", dsl=dsl("revenue", filters=[("region", "华北")], time=L1), note=_NOTE_RESOLVED),
+            T("旗舰店店型上月客单价", dsl=dsl("avg_order_value", filters=[("store_type", "旗舰店")], time=L1)),
+            T("那标准店呢", dsl=dsl("avg_order_value", filters=[("store_type", "标准店")], time=L1), note=_NOTE_RESOLVED),
+            T("烘焙品类上月毛利率", dsl=dsl("gross_margin_rate", filters=[("category", "烘焙")], time=L1)),
+            T("那饮品呢", dsl=dsl("gross_margin_rate", filters=[("category", "饮品")], time=L1), note=_NOTE_RESOLVED),
+        ],
+    },
+    # ---- constraint_deep（L6→L12 窗口切换继承，deep_v2 md38-42 移植） ----
+    {
+        "id": "mcb12", "scenario": "constraint_deep", "role": "boss",
+        "desc": "coffee 口径约束加深：堂食近6个月→外卖换血（L6 保持）→显式切近12个月毛利率→外带换血（L12 继承）→渠道分组跟随",
+        "turns": [
+            T("堂食渠道近6个月销售额", dsl=dsl("revenue", filters=[("channel", "堂食")], time=L6)),
+            T("那外卖呢", dsl=dsl("revenue", filters=[("channel", "外卖")], time=L6), note=_NOTE_RESOLVED),
+            T("近12个月外卖渠道的毛利率", dsl=dsl("gross_margin_rate", filters=[("channel", "外卖")], time=L12)),
+            T("那外带呢", dsl=dsl("gross_margin_rate", filters=[("channel", "外带")], time=L12), note=_NOTE_RESOLVED),
+            T("近12个月各渠道的销售额", dsl=dsl("revenue", dims=["channel"], time=L12)),
+        ],
+    },
+    # ---- refusal_downgrade（拒答后降维追问，deep_v2 md35-37 移植） ----
+    {
+        "id": "mcb13", "scenario": "refusal_downgrade", "role": "boss",
+        "desc": "coffee 会员复购率未采集拒答→降维问店型消费会员数→外卖客单价归因→堂食换血→品类客单价收束",
+        "turns": [
+            T("上月会员复购率是多少", kind="refusal"),
+            T("上月各店型的消费会员数", dsl=dsl("member_count", dims=["store_type"], time=L1)),
+            T("为什么上月外卖渠道的客单价下滑了",
+              dsl=dsl("avg_order_value", filters=[("channel", "外卖")], time=L1, direction="asc")),
+            T("那堂食呢", dsl=dsl("avg_order_value", filters=[("channel", "堂食")], time=L1, direction="asc"),
+              note=_NOTE_RESOLVED),
+            T("上月各品类的客单价", dsl=dsl("avg_order_value", dims=["category"], time=L1)),
+        ],
+    },
+    # ---- mixed_long（六轮混合长流加长位） ----
+    {
+        "id": "mcb14", "scenario": "mixed_long", "role": "boss",
+        "desc": "coffee 六轮混合长流：趋势→烘焙毛利额→饮品换血→店型趋势→显式区间毛利率→渠道客单价收束",
+        "turns": [
+            T("近12个月销售额趋势", dsl=dsl("revenue", dims=["month"], time=L12)),
+            T("上月烘焙品类的毛利额", dsl=dsl("gross_margin", filters=[("category", "烘焙")], time=L1)),
+            T("那饮品呢", dsl=dsl("gross_margin", filters=[("category", "饮品")], time=L1), note=_NOTE_RESOLVED),
+            T("近6个月各店型销售额趋势", dsl=dsl("revenue", dims=["month", "store_type"], time=L6)),
+            T("2025年1月到6月的毛利率", dsl=dsl("gross_margin_rate", time=BT("2025-01", "2025-06"))),
+            T("上月各渠道的客单价", dsl=dsl("avg_order_value", dims=["channel"], time=L1)),
+        ],
+    },
 ]
 
 # ================= saas（数据集 C：基础/专业/旗舰 × 五行业 × 直销/代理/自助） =================
@@ -305,6 +408,87 @@ ITEMS_CC: list[dict] = [
             T("那基础版呢", dsl=dsl("seat_count", filters=[("tier", "基础版")], time=L1), note=_NOTE_RESOLVED),
             T("近6个月各渠道席位数趋势", dsl=dsl("seat_count", dims=["month", "channel"], time=L6)),
             T("2025年1月到6月的毛利额", dsl=dsl("gross_margin", time=BT("2025-01", "2025-06"))),
+        ],
+    },
+    # ================= [1B7] 扩容（deep_v2 能力面移植，mcc08..mcc13） =================
+    # ---- double_suspend（双挂起链：同 thread 两次 interrupt） ----
+    {
+        "id": "mcc08", "scenario": "double_suspend", "role": "boss", "suspend": True,
+        "desc": "saas 双挂起链：挂起→澄清毛利率出数→档位毛利率分组→新问题再挂起→澄清席位数→行业席位数收束",
+        "turns": [
+            T("最近生意怎么样", kind="suspend"),
+            T("毛利率", kind="answer", resume=True, merged=True, dsl=dsl("gross_margin_rate")),
+            T("上月各套餐档位的毛利率", dsl=dsl("gross_margin_rate", dims=["tier"], time=L1)),
+            T("最近整体表现怎么样", kind="suspend"),
+            T("席位数", kind="answer", resume=True, merged=True, dsl=dsl("seat_count")),
+            T("上月各行业的席位数", dsl=dsl("seat_count", dims=["industry"], time=L1)),
+        ],
+    },
+    # ---- cache_boundary（缓存指纹边界：命中/不命中双向钉死） ----
+    {
+        "id": "mcc09", "scenario": "cache_boundary", "role": "boss",
+        "desc": "saas 缓存边界：旗舰版毛利率复问命中→换指标毛利额不命中→档位换血（专业版）不命中→档位毛利率分组",
+        "turns": [
+            T("上月旗舰版套餐档位的毛利率", dsl=dsl("gross_margin_rate", filters=[("tier", "旗舰版")], time=L1)),
+            T("上月旗舰版套餐档位的毛利率", dsl=dsl("gross_margin_rate", filters=[("tier", "旗舰版")], time=L1),
+              from_cache=True),
+            T("上月旗舰版套餐档位的毛利额", dsl=dsl("gross_margin", filters=[("tier", "旗舰版")], time=L1),
+              from_cache=False),
+            T("那专业版呢", dsl=dsl("gross_margin", filters=[("tier", "专业版")], time=L1),
+              from_cache=False, note=_NOTE_RESOLVED),
+            T("上月各套餐档位的毛利率", dsl=dsl("gross_margin_rate", dims=["tier"], time=L1)),
+        ],
+    },
+    # ---- chain_deep（三类型轮转实体链） ----
+    {
+        "id": "mcc10", "scenario": "chain_deep", "role": "boss",
+        "desc": "saas 三实体类型轮转链：region 华东→华南→tier 旗舰版→专业版→industry 制造→零售（指标随链切换）",
+        "turns": [
+            T("华东地区上月MRR", dsl=dsl("mrr", filters=[("region", "华东")], time=L1)),
+            T("那华南呢", dsl=dsl("mrr", filters=[("region", "华南")], time=L1), note=_NOTE_RESOLVED),
+            T("旗舰版套餐档位上月席位数", dsl=dsl("seat_count", filters=[("tier", "旗舰版")], time=L1)),
+            T("那专业版呢", dsl=dsl("seat_count", filters=[("tier", "专业版")], time=L1), note=_NOTE_RESOLVED),
+            T("制造行业上月ARPU", dsl=dsl("arpu", filters=[("industry", "制造")], time=L1)),
+            T("那零售呢", dsl=dsl("arpu", filters=[("industry", "零售")], time=L1), note=_NOTE_RESOLVED),
+        ],
+    },
+    # ---- constraint_deep（L6→L12 窗口切换继承） ----
+    {
+        "id": "mcc11", "scenario": "constraint_deep", "role": "boss",
+        "desc": "saas 口径约束加深：直销近6个月毛利额→代理换血（L6 保持）→显式切近12个月毛利率→自助换血（L12 继承）→渠道分组跟随",
+        "turns": [
+            T("直销渠道近6个月毛利额", dsl=dsl("gross_margin", filters=[("channel", "直销")], time=L6)),
+            T("那代理呢", dsl=dsl("gross_margin", filters=[("channel", "代理")], time=L6), note=_NOTE_RESOLVED),
+            T("近12个月代理渠道的毛利率", dsl=dsl("gross_margin_rate", filters=[("channel", "代理")], time=L12)),
+            T("那自助呢", dsl=dsl("gross_margin_rate", filters=[("channel", "自助")], time=L12), note=_NOTE_RESOLVED),
+            T("近12个月各渠道的毛利额", dsl=dsl("gross_margin", dims=["channel"], time=L12)),
+        ],
+    },
+    # ---- refusal_downgrade（拒答后降维追问） ----
+    {
+        "id": "mcc12", "scenario": "refusal_downgrade", "role": "boss",
+        "desc": "saas 满意度未采集拒答→降维问行业付费客户数→零售席位数归因→金融换血→渠道账单数收束",
+        "turns": [
+            T("客户满意度上月怎么样", kind="refusal"),
+            T("上月各行业的付费客户数", dsl=dsl("company_count", dims=["industry"], time=L1)),
+            T("为什么上月零售行业的席位数下滑了",
+              dsl=dsl("seat_count", filters=[("industry", "零售")], time=L1, direction="asc")),
+            T("那金融呢", dsl=dsl("seat_count", filters=[("industry", "金融")], time=L1, direction="asc"),
+              note=_NOTE_RESOLVED),
+            T("上月各渠道的账单数", dsl=dsl("invoice_count", dims=["channel"], time=L1)),
+        ],
+    },
+    # ---- mixed_long（六轮混合长流加长位） ----
+    {
+        "id": "mcc13", "scenario": "mixed_long", "role": "boss",
+        "desc": "saas 六轮混合长流：渠道MRR趋势→互联网席位数→金融换血→档位毛利率趋势→显式区间MRR→渠道账单数收束",
+        "turns": [
+            T("近6个月各渠道MRR趋势", dsl=dsl("mrr", dims=["month", "channel"], time=L6)),
+            T("上月互联网行业的席位数", dsl=dsl("seat_count", filters=[("industry", "互联网")], time=L1)),
+            T("那金融呢", dsl=dsl("seat_count", filters=[("industry", "金融")], time=L1), note=_NOTE_RESOLVED),
+            T("近6个月各套餐档位的毛利率趋势", dsl=dsl("gross_margin_rate", dims=["month", "tier"], time=L6)),
+            T("2025年3月到8月的MRR", dsl=dsl("mrr", time=BT("2025-03", "2025-08"))),
+            T("上月各渠道的账单数", dsl=dsl("invoice_count", dims=["channel"], time=L1)),
         ],
     },
 ]
@@ -394,6 +578,87 @@ ITEMS_CD: list[dict] = [
             T("那套房呢", dsl=dsl("booking_count", filters=[("room_type", "套房")], time=L1), note=_NOTE_RESOLVED),
         ],
     },
+    # ================= [1B7] 扩容（deep_v2 能力面移植，mcd08..mcd13） =================
+    # ---- double_suspend（双挂起链：同 thread 两次 interrupt） ----
+    {
+        "id": "mcd08", "scenario": "double_suspend", "role": "boss", "suspend": True,
+        "desc": "hotel 双挂起链：挂起→澄清间夜数出数→店型间夜数分组→新问题再挂起→澄清平均房价→房型房价收束",
+        "turns": [
+            T("最近入住情况怎么样", kind="suspend"),
+            T("间夜数", kind="answer", resume=True, merged=True, dsl=dsl("room_nights")),
+            T("上月各酒店类型的间夜数", dsl=dsl("room_nights", dims=["hotel_type"], time=L1)),
+            T("最近生意表现怎么样", kind="suspend"),
+            T("平均房价", kind="answer", resume=True, merged=True, dsl=dsl("adr")),
+            T("上月各房型的平均房价", dsl=dsl("adr", dims=["room_type"], time=L1)),
+        ],
+    },
+    # ---- cache_boundary（缓存指纹边界：命中/不命中双向钉死） ----
+    {
+        "id": "mcd09", "scenario": "cache_boundary", "role": "boss",
+        "desc": "hotel 缓存边界：度假间夜数复问命中→换指标房费收入不命中→店型换血（商务）不命中→店型房费收入分组",
+        "turns": [
+            T("上月度假店型的间夜数", dsl=dsl("room_nights", filters=[("hotel_type", "度假")], time=L1)),
+            T("上月度假店型的间夜数", dsl=dsl("room_nights", filters=[("hotel_type", "度假")], time=L1),
+              from_cache=True),
+            T("上月度假店型的房费收入", dsl=dsl("room_revenue", filters=[("hotel_type", "度假")], time=L1),
+              from_cache=False),
+            T("那商务呢", dsl=dsl("room_revenue", filters=[("hotel_type", "商务")], time=L1),
+              from_cache=False, note=_NOTE_RESOLVED),
+            T("上月各酒店类型的房费收入", dsl=dsl("room_revenue", dims=["hotel_type"], time=L1)),
+        ],
+    },
+    # ---- chain_deep（三类型轮转实体链） ----
+    {
+        "id": "mcd10", "scenario": "chain_deep", "role": "boss",
+        "desc": "hotel 三实体类型轮转链：region 华南→华北→hotel_type 度假→商务→room_type 大床→套房（指标随链切换）",
+        "turns": [
+            T("华南地区上月房费收入", dsl=dsl("room_revenue", filters=[("region", "华南")], time=L1)),
+            T("那华北呢", dsl=dsl("room_revenue", filters=[("region", "华北")], time=L1), note=_NOTE_RESOLVED),
+            T("度假店型上月平均房价", dsl=dsl("adr", filters=[("hotel_type", "度假")], time=L1)),
+            T("那商务呢", dsl=dsl("adr", filters=[("hotel_type", "商务")], time=L1), note=_NOTE_RESOLVED),
+            T("大床房型上月间夜数", dsl=dsl("room_nights", filters=[("room_type", "大床")], time=L1)),
+            T("那套房呢", dsl=dsl("room_nights", filters=[("room_type", "套房")], time=L1), note=_NOTE_RESOLVED),
+        ],
+    },
+    # ---- constraint_deep（L6→L12 窗口切换继承） ----
+    {
+        "id": "mcd11", "scenario": "constraint_deep", "role": "boss",
+        "desc": "hotel 口径约束加深：直销近6个月毛利率→旅行社换血（L6 保持）→显式切近12个月毛利额→协议换血（L12 继承）→渠道分组跟随",
+        "turns": [
+            T("直销渠道近6个月毛利率", dsl=dsl("gross_margin_rate", filters=[("channel", "直销")], time=L6)),
+            T("那旅行社呢", dsl=dsl("gross_margin_rate", filters=[("channel", "旅行社")], time=L6), note=_NOTE_RESOLVED),
+            T("近12个月旅行社渠道的毛利额", dsl=dsl("gross_margin", filters=[("channel", "旅行社")], time=L12)),
+            T("那协议呢", dsl=dsl("gross_margin", filters=[("channel", "协议")], time=L12), note=_NOTE_RESOLVED),
+            T("近12个月各渠道的毛利率", dsl=dsl("gross_margin_rate", dims=["channel"], time=L12)),
+        ],
+    },
+    # ---- refusal_downgrade（拒答后降维追问） ----
+    {
+        "id": "mcd12", "scenario": "refusal_downgrade", "role": "boss",
+        "desc": "hotel 满意度未采集拒答→降维问店型入住宾客数→亲子房价归因→大床换血→渠道预订量收束",
+        "turns": [
+            T("上月各酒店的客户满意度", kind="refusal"),
+            T("上月各酒店类型的入住宾客数", dsl=dsl("guest_count", dims=["hotel_type"], time=L1)),
+            T("为什么上月亲子房型的平均房价下滑了",
+              dsl=dsl("adr", filters=[("room_type", "亲子")], time=L1, direction="asc")),
+            T("那大床呢", dsl=dsl("adr", filters=[("room_type", "大床")], time=L1, direction="asc"),
+              note=_NOTE_RESOLVED),
+            T("上月各渠道的预订量", dsl=dsl("booking_count", dims=["channel"], time=L1)),
+        ],
+    },
+    # ---- mixed_long（六轮混合长流加长位） ----
+    {
+        "id": "mcd13", "scenario": "mixed_long", "role": "boss",
+        "desc": "hotel 六轮混合长流：店型房费收入趋势→华东预订量→华南换血→渠道间夜数趋势→显式区间平均房价→房型间夜数收束",
+        "turns": [
+            T("近6个月各店型的房费收入趋势", dsl=dsl("room_revenue", dims=["month", "hotel_type"], time=L6)),
+            T("上月华东地区的预订量", dsl=dsl("booking_count", filters=[("region", "华东")], time=L1)),
+            T("那华南呢", dsl=dsl("booking_count", filters=[("region", "华南")], time=L1), note=_NOTE_RESOLVED),
+            T("近12个月各渠道的间夜数趋势", dsl=dsl("room_nights", dims=["month", "channel"], time=L12)),
+            T("2025年2月到7月的平均房价", dsl=dsl("adr", time=BT("2025-02", "2025-07"))),
+            T("上月各房型的间夜数", dsl=dsl("room_nights", dims=["room_type"], time=L1)),
+        ],
+    },
 ]
 
 SOURCES: list[tuple[str, object, list[dict], Path]] = [
@@ -466,13 +731,20 @@ def _probe_answer(effective_q: str, role: str, gold_dsl: dict, spec, tag: str) -
 
 
 def self_check_source(spec, items: list[dict]) -> list[str]:
-    """构建期自检（单源）：逐轮模拟 runner 接线（DATASET 切源 → resolve → ctx.set）后四重探针。"""
+    """构建期自检（单源）：逐轮模拟 runner 接线（DATASET 切源 → resolve → ctx.set）后四重探针。
+
+    [1B7] 升级：resume 轮 ctx 同步（与 runner/deep_v2 接线一致）；from_cache 双向指纹钉死
+    （True：同组早前须有同「指纹×role」answer 轮；False：不得有——指纹取自有效问题 mock
+    解析结果，与 runner 缓存键同源 fingerprint(state.dsl, role, spec.name)）；
+    轮数边界随场景（TURN_BOUNDS）；double_suspend/cache_boundary 场景专属钉子。
+    """
     problems: list[str] = []
     turns_total = 0
     with _dataset_scope(spec.name):
         for item in items:
             ctx = ""            # 与 runner 一致：ctx.set(sid, 改写后问题)
             suspended_q = ""
+            fp_seen: set[str] = set()   # 早前 answer 轮的 (指纹)——role 恒组级，指纹已含 role
             for tno, turn in enumerate(item["turns"], 1):
                 turns_total += 1
                 tag = f"{item['id']}.t{tno}"
@@ -480,7 +752,10 @@ def self_check_source(spec, items: list[dict]) -> list[str]:
                 kind = exp["kind"]
                 role = turn.get("role", item.get("role", "boss"))
                 if turn.get("resume"):
-                    # clarify_suspend_node 的合并规则：f'{挂起时问题}（用户澄清：{answer}）'
+                    # runner 接线次序：先 resolve（resume 答案为指标词恒不变）→ ctx.set；
+                    # 图内 clarify_suspend_node 合并 f'{挂起时问题}（用户澄清：{answer}）'
+                    raw_q, _note = resolve_followup(turn["q"], ctx, enabled=True)
+                    ctx = raw_q
                     effective = f"{suspended_q}（用户澄清：{turn['q']}）"
                 else:
                     effective, note = resolve_followup(turn["q"], ctx, enabled=True)
@@ -502,29 +777,47 @@ def self_check_source(spec, items: list[dict]) -> list[str]:
                     continue
                 if kind == "answer":
                     problems += _probe_answer(effective, role, exp["dsl"], spec, tag)
-                    if exp.get("from_cache"):
-                        # 缓存命中钉死（指纹按 spec：dataset 显式参与，跨源绝不串键）：
-                        # 同组早前须存在同 DSL 指纹的 answer 轮（cache.clear 按组执行）
-                        earlier_fps = {
-                            fingerprint(t2["expect"]["dsl"], t2.get("role", item.get("role", "boss")),
-                                        dataset=spec.name)
-                            for t2 in item["turns"][: tno - 1]
-                            if t2["expect"]["kind"] == "answer" and t2["expect"].get("dsl") is not None
-                        }
-                        if fingerprint(exp["dsl"], role, dataset=spec.name) not in earlier_fps:
-                            problems.append(f"{tag} from_cache=True 但同组无同指纹早前轮（不会命中）")
-            if not (3 <= len(item["turns"]) <= 5):
-                problems.append(f"{item['id']} 轮数 {len(item['turns'])} 越界（要求 3-5）")
-            # 能力维度覆盖（与 deep 同规则）：每组至少一个超出裸 answer(boss 金标) 的期望
-            if not any(
-                t["expect"].get("note_contains") or t["expect"].get("merged_contains")
-                or t["expect"].get("from_cache") or t["expect"]["kind"] != "answer"
-                for t in item["turns"]
-            ) and item.get("role", "boss") == "boss":
-                problems.append(f"{item['id']} 无任何超出裸 answer 的期望（缺能力覆盖）")
+                    # from_cache 双向钉死（指纹 = fingerprint(mock 解析 DSL, role, spec.name)，
+                    # 与 nodes.py 缓存键同源；cache.clear 按组执行，同组早前轮即命中域）
+                    fc = exp.get("from_cache")
+                    if fc is not None:
+                        fp = fingerprint(_parse_question(effective, spec), role, dataset=spec.name)
+                        if fc and fp not in fp_seen:
+                            problems.append(f"{tag} from_cache=True 但同组早前无同「指纹×role」轮（不会命中）")
+                        if not fc and fp in fp_seen:
+                            problems.append(f"{tag} from_cache=False 但同组早前已有同「指纹×role」轮（会误命中）")
+                    fp_seen.add(fingerprint(_parse_question(effective, spec), role, dataset=spec.name))
+            lo, hi = TURN_BOUNDS.get(item["scenario"], TURN_BOUNDS["_default"])
+            if not (lo <= len(item["turns"]) <= hi):
+                problems.append(f"{item['id']} [{item['scenario']}] 轮数 {len(item['turns'])} 越界（要求 {lo}-{hi}）")
+            problems += _policy_check(item)
     kind_stat = Counter(t["expect"]["kind"] for it in items for t in it["turns"])
     print(f"  自检统计 [{spec.name}]：{len(items)} 组 / {turns_total} 轮，"
           f"轮型分布 {dict(sorted(kind_stat.items()))}")
+    return problems
+
+
+def _policy_check(item: dict) -> list[str]:
+    """[1B7] 场景专属钉子（deep_v2 口径移植）+ 能力覆盖。"""
+    problems: list[str] = []
+    sid, scen = item["id"], item["scenario"]
+    has_capability = any(
+        t["expect"].get("note_contains") or t["expect"].get("merged_contains")
+        or t["expect"].get("from_cache") is not None or t["expect"]["kind"] != "answer"
+        for t in item["turns"]
+    ) or item.get("role", "boss") != "boss"
+    if not has_capability:
+        problems.append(f"{sid} 无任何超出裸 answer 的期望（缺能力覆盖）")
+    if scen == "double_suspend":
+        n_suspend = sum(1 for t in item["turns"] if t["expect"]["kind"] == "suspend")
+        if n_suspend != 2:
+            problems.append(f"{sid} 双挂起链 suspend 轮数 {n_suspend} != 2")
+        if not item.get("suspend"):
+            problems.append(f"{sid} double_suspend 组缺 suspend=true（runner 走一次性路径挂不起）")
+    if scen == "cache_boundary":
+        pins = [t["expect"].get("from_cache") for t in item["turns"] if t["expect"].get("from_cache") is not None]
+        if not (True in pins and False in pins):
+            problems.append(f"{sid} 缓存边界组须同时钉死命中与不命中（现钉 {pins}）")
     return problems
 
 
@@ -534,31 +827,31 @@ def self_check() -> list[str]:
     all_scenarios: set[str] = set()
     total_groups = total_turns = 0
     for name, spec, items, _target in SOURCES:
-        if not (6 <= len(items) <= 8):
-            problems.append(f"[{name}] 组数 {len(items)} 越界（要求 6-8）")
+        if not (13 <= len(items) <= 14):
+            problems.append(f"[{name}] 组数 {len(items)} 越界（要求 13-14）")
         total_groups += len(items)
         total_turns += sum(len(i["turns"]) for i in items)
         all_scenarios |= {i["scenario"] for i in items}
         problems += self_check_source(spec, items)
-    if not (18 <= total_groups <= 24):
-        problems.append(f"三源合计组数 {total_groups} 越界（要求 18-24）")
-    if not (70 <= total_turns <= 110):
-        problems.append(f"三源合计轮数 {total_turns} 越界（要求 70-110）")
+    if total_groups != 40:
+        problems.append(f"三源合计组数应为 40，实际 {total_groups}")
+    if not (150 <= total_turns <= 220):
+        problems.append(f"三源合计轮数 {total_turns} 越界（要求 150-220）")
     missing = set(SCENARIOS) - all_scenarios
     if missing:
-        problems.append(f"scenario 模板覆盖缺失：{sorted(missing)}（要求 9 类并集齐全）")
+        problems.append(f"scenario 模板覆盖缺失：{sorted(missing)}（要求 14 类并集齐全）")
     unknown = all_scenarios - set(SCENARIOS)
     if unknown:
         problems.append(f"未知 scenario：{sorted(unknown)}")
     if sum(1 for _, _, items, _ in SOURCES for i in items if i.get("role", "boss") != "boss") < 1:
         problems.append("无非 boss 角色组（ROLE_SCOPES 三源共享覆盖缺失）")
     print(f"跨源完整性：合计 {total_groups} 组 / {total_turns} 轮，"
-          f"scenario 并集 {len(all_scenarios)}/9 类")
+          f"scenario 并集 {len(all_scenarios)}/{len(SCENARIOS)} 类")
     return problems
 
 
-def build_source(spec, items: list[dict], path: Path, write: bool) -> str:
-    """单源定稿：金标 compile_sql(role, spec) 生成后写入 {"_note", "items"} JSON。"""
+def build_source(spec, items: list[dict]) -> tuple[dict, str]:
+    """单源定稿：金标 compile_sql(role, spec) 生成后返回 {"_note", "items"} 文档与摘要。"""
     out_items = []
     for item in items:
         out_item = {k: item[k] for k in ("id", "scenario", "role", "desc") if k in item}
@@ -581,8 +874,11 @@ def build_source(spec, items: list[dict], path: Path, write: bool) -> str:
 
     total_turns = sum(len(i["turns"]) for i in out_items)
     note = (
-        f"跨源多轮评测集（[1B6]，2026-11-20）：{spec.name} 源 {len(out_items)} 组 × 3-5 轮（{total_turns} 轮），"
-        "scenario 模板复用 multiturn_deep 的 9 类（指代消解词表已 spec 化——"
+        f"跨源多轮评测集（[1B6] 三源首建 2026-11-20，[1B7] 扩容 2026-11-22）："
+        f"{spec.name} 源 {len(out_items)} 组 × 3-6 轮（{total_turns} 轮），"
+        "scenario 模板 = multiturn_deep 的 9 类 + [1B7] 自 deep_v2 移植的 5 类能力面"
+        "（双挂起链 double_suspend / 缓存指纹边界 cache_boundary / 实体链加深 chain_deep / "
+        "口径约束加深 constraint_deep / 拒答后降维 refusal_downgrade；指代消解词表已 spec 化——"
         "实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。"
         f"answer 轮金标由 compile_sql(role, spec={spec.name}) 生成，判分库={spec.db_abs_path.name}"
         "（scripts/build_multiturn_cross_source.py 可重建/自检）。"
@@ -591,14 +887,44 @@ def build_source(spec, items: list[dict], path: Path, write: bool) -> str:
         % (spec.name, {"coffee": "b", "saas": "c", "hotel": "d"}[spec.name])
     )
     doc = {"_note": note, "items": out_items}
-    if write:
-        path.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    return f"[{spec.name}] 已构建 {len(out_items)} 组 / {total_turns} 轮（金标 compile_sql(role, spec) 生成）"
+    msg = f"[{spec.name}] 已构建 {len(out_items)} 组 / {total_turns} 轮（金标 compile_sql(role, spec) 生成）"
+    return doc, msg
+
+
+def _item_blocks(text: str) -> list[str]:
+    """按 indent=1 序列化形态切出 items 数组的逐组字节块（组边界 = 恰 2 空格缩进的 {/}）。
+
+    组块内部所有嵌套大括号都带更深缩进（3+ 空格），故 "\\n  {"（恰 2 空格）只会出现在
+    组边界上；块尾逗号剥离后即可跨文件逐组比对（末组在旧文件无逗号、新文件有）。
+    """
+    start = text.index('"items": [') + len('"items": [')
+    end = text.index("\n ]", start)
+    body = text[start:end]
+    parts = re.split(r"(?=\n  \{)", body)
+    return [p.strip().rstrip(",") for p in parts if p.strip()]
+
+
+def _freeze_prefix_problems(name: str, target: Path, new_text: str) -> list[str]:
+    """[1B6] 现存 22 组冻结前缀逐字节保留断言：旧文件每组字节块必须在新产物中原样在前缀位。
+
+    三个跨源文件（1B6 新建、未冻结）允许重生成，但现存组重生成前后字节必须零漂移——
+    新增组只许追加在尾部，_note 元信息行随组数/轮数更新（不属冻结语义）。
+    """
+    if not target.exists():
+        return []
+    old_blocks = _item_blocks(target.read_text(encoding="utf-8"))
+    new_blocks = _item_blocks(new_text)
+    if len(old_blocks) > len(new_blocks):
+        return [f"[{name}] 现存组数 {len(old_blocks)} 超过新产物组数 {len(new_blocks)}"]
+    for i, (a, b) in enumerate(zip(old_blocks, new_blocks)):
+        if a != b:
+            return [f"[{name}] 冻结前缀组字节漂移（首个漂移组序号 {i}，组内容被改动）"]
+    return []
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--check", action="store_true", help="只跑自检，不写盘")
+    ap.add_argument("--check", action="store_true", help="只跑自检（含冻结前缀字节保留断言），不写盘")
     args = ap.parse_args()
 
     problems = self_check()
@@ -609,16 +935,28 @@ def main() -> int:
         return 1
     print("自检通过：逐轮有效问题（消解/合并后）mock 重答与金标同库一致；"
           "clarify/refusal/suspend verdict 实判一致（clarifier 随 spec）；"
-          "note/merged 期望与 resolver 产出核对；from_cache 指纹按 spec 钉死")
+          "note/merged 期望与 resolver 产出核对；from_cache 双向指纹钉死；"
+          "40 组 / scenario 并集 14 类")
 
+    froze_fail = False
     for name, spec, items, target in SOURCES:
-        write = not args.check
-        msg = build_source(spec, items, target, write)
+        doc, msg = build_source(spec, items)
+        new_text = json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
+        prefix_problems = _freeze_prefix_problems(name, target, new_text)
+        if prefix_problems:
+            froze_fail = True
+            for p in prefix_problems:
+                print("  -", p)
+            continue
+        if not args.check:
+            target.write_text(new_text, encoding="utf-8")
         print(msg)
-        if write:
-            print(f"  已写入 {target.relative_to(ROOT)}")
+        if not args.check:
+            print(f"  已写入 {target.relative_to(ROOT)}（现存组字节零漂移 + 新增组尾部追加）")
+    if froze_fail:
+        return 1
     if not args.check:
-        print("三源跨源多轮评测集构建完成（冻结集零触碰：仅新增三个文件）")
+        print("三源跨源多轮评测集构建完成（三文件合计 40 组；现存 22 组逐字节保留，仅尾部追加 18 组）")
     return 0
 
 

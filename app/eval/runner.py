@@ -29,15 +29,17 @@ from ..data.sandbox import execute_sync
 
 DATASET = Path(__file__).resolve().parent.parent.parent / "eval" / "dataset.json"
 
-# --dataset 具名别名（[1B4-AB] 任务一，[1B6] 扩 v4/d）：v3 等短名 → 评测集路径；未命中的
-# 值按路径处理（向后兼容：--dataset eval/dataset_v2_140.json 等既有用法逐字不变，缺省仍为
-# v1 回归集）。
+# --dataset 具名别名（[1B4-AB] 任务一，[1B6] 扩 v4/d，[1B7] 扩 v5）：短名 → 评测集路径；
+# 未命中的值按路径处理（向后兼容：--dataset eval/dataset_v2_140.json 等既有用法逐字
+# 不变，缺省仍为 v1 回归集）。
 DATASET_ALIASES: dict[str, str | None] = {
     "v1": None,  # 默认 v1 回归集（33 条 smoke）
     "v2": "eval/dataset_v2.json",
     "v2_140": "eval/dataset_v2_140.json",
     "v3": "eval/dataset_v3_300.json",
     "v4": "eval/dataset_v4_600.json",
+    # [1B7] v5 千条集：冻结 v4_600 600 条 + 新增 400 条（三过滤/scenario×过滤/跨源三连）
+    "v5": "eval/dataset_v5_1000.json",
     "b": "eval/dataset_b.json",
     "c": "eval/dataset_c.json",
     # 1B5 踩坑补遗：d 曾漏配——`--dataset d` 报"未知数据集"只能走全路径，顺手补齐
@@ -281,7 +283,7 @@ async def main():
     ap.add_argument("--only", choices=["query", "refusal", "clarify", "drill"], default=None)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--dataset", type=str, default=None,
-                    help="评测集：具名别名（v1/v2/v2_140/v3/v4/b/c/d/scenario）或路径（相对项目根或绝对），缺省 v1 回归集")
+                    help="评测集：具名别名（v1/v2/v2_140/v3/v4/v5/b/c/d/scenario）或路径（相对项目根或绝对），缺省 v1 回归集")
     ap.add_argument("--split", type=str, default=None,
                     help="只跑标记 split 的条目（如 holdout），缺省全部")
     # AB-12 语义修正（评审 5.0 降级后残留缺口）：最低总准确率阈值——低于即

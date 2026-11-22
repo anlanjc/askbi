@@ -1,5 +1,5 @@
 {
- "_note": "跨源多轮评测集（[1B6]，2026-11-20）：saas 源 7 组 × 3-5 轮（32 轮），scenario 模板复用 multiturn_deep 的 9 类（指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=saas) 生成，判分库=askbi_c.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=saas LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_c.json",
+ "_note": "跨源多轮评测集（[1B6] 三源首建 2026-11-20，[1B7] 扩容 2026-11-22）：saas 源 13 组 × 3-6 轮（65 轮），scenario 模板 = multiturn_deep 的 9 类 + [1B7] 自 deep_v2 移植的 5 类能力面（双挂起链 double_suspend / 缓存指纹边界 cache_boundary / 实体链加深 chain_deep / 口径约束加深 constraint_deep / 拒答后降维 refusal_downgrade；指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=saas) 生成，判分库=askbi_c.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=saas LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_c.json",
  "items": [
   {
    "id": "mcc01",
@@ -285,6 +285,298 @@
      "expect": {
       "kind": "answer",
       "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= '2025-01' AND strftime('%Y-%m', i.invoice_date) <= '2025-06'\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc08",
+   "scenario": "double_suspend",
+   "role": "boss",
+   "desc": "saas 双挂起链：挂起→澄清毛利率出数→档位毛利率分组→新问题再挂起→澄清席位数→行业席位数收束",
+   "suspend": true,
+   "turns": [
+    {
+     "q": "最近生意怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "毛利率",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各套餐档位的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT p.tier AS tier, ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY p.tier\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "最近整体表现怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "席位数",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各行业的席位数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT c.industry AS industry, SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY c.industry\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc09",
+   "scenario": "cache_boundary",
+   "role": "boss",
+   "desc": "saas 缓存边界：旗舰版毛利率复问命中→换指标毛利额不命中→档位换血（专业版）不命中→档位毛利率分组",
+   "turns": [
+    {
+     "q": "上月旗舰版套餐档位的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '旗舰版'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月旗舰版套餐档位的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '旗舰版'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": true
+     }
+    },
+    {
+     "q": "上月旗舰版套餐档位的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '旗舰版'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false
+     }
+    },
+    {
+     "q": "那专业版呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '专业版'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false,
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各套餐档位的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT p.tier AS tier, ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY p.tier\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc10",
+   "scenario": "chain_deep",
+   "role": "boss",
+   "desc": "saas 三实体类型轮转链：region 华东→华南→tier 旗舰版→专业版→industry 制造→零售（指标随链切换）",
+   "turns": [
+    {
+     "q": "华东地区上月MRR",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats * l.unit_price) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.region = '华东'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那华南呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats * l.unit_price) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.region = '华南'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "旗舰版套餐档位上月席位数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '旗舰版'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那专业版呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND p.tier = '专业版'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "制造行业上月ARPU",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) / NULLIF(COUNT(DISTINCT i.company_id), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '制造'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那零售呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) / NULLIF(COUNT(DISTINCT i.company_id), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '零售'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc11",
+   "scenario": "constraint_deep",
+   "role": "boss",
+   "desc": "saas 口径约束加深：直销近6个月毛利额→代理换血（L6 保持）→显式切近12个月毛利率→自助换血（L12 继承）→渠道分组跟随",
+   "turns": [
+    {
+     "q": "直销渠道近6个月毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND i.channel = '直销'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那代理呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND i.channel = '代理'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月代理渠道的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND i.channel = '代理'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那自助呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND i.channel = '自助'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月各渠道的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT i.channel AS channel, (SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost)) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH)\nGROUP BY i.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc12",
+   "scenario": "refusal_downgrade",
+   "role": "boss",
+   "desc": "saas 满意度未采集拒答→降维问行业付费客户数→零售席位数归因→金融换血→渠道账单数收束",
+   "turns": [
+    {
+     "q": "客户满意度上月怎么样",
+     "expect": {
+      "kind": "refusal"
+     }
+    },
+    {
+     "q": "上月各行业的付费客户数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT c.industry AS industry, COUNT(DISTINCT i.company_id) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY c.industry\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "为什么上月零售行业的席位数下滑了",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '零售'\nORDER BY value ASC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那金融呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '金融'\nORDER BY value ASC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各渠道的账单数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT i.channel AS channel, COUNT(DISTINCT i.invoice_id) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY i.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcc13",
+   "scenario": "mixed_long",
+   "role": "boss",
+   "desc": "saas 六轮混合长流：渠道MRR趋势→互联网席位数→金融换血→档位毛利率趋势→显式区间MRR→渠道账单数收束",
+   "turns": [
+    {
+     "q": "近6个月各渠道MRR趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', i.invoice_date) AS month, i.channel AS channel, SUM(l.seats * l.unit_price) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH)\nGROUP BY strftime('%Y-%m', i.invoice_date), i.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月互联网行业的席位数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '互联网'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那金融呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND c.industry = '金融'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近6个月各套餐档位的毛利率趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', i.invoice_date) AS month, p.tier AS tier, ((SUM(l.seats * l.unit_price)) - (SUM(l.seats * p.seat_cost))) / NULLIF((SUM(l.seats * l.unit_price)), 0) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH)\nGROUP BY strftime('%Y-%m', i.invoice_date), p.tier\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "2025年3月到8月的MRR",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(l.seats * l.unit_price) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= '2025-03' AND strftime('%Y-%m', i.invoice_date) <= '2025-08'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月各渠道的账单数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT i.channel AS channel, COUNT(DISTINCT i.invoice_id) AS value\nFROM invoice_lines l JOIN invoices i ON l.invoice_id = i.invoice_id JOIN companies c ON i.company_id = c.company_id JOIN plans p ON l.plan_id = p.plan_id\nWHERE strftime('%Y-%m', i.invoice_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY i.channel\nORDER BY value DESC\nLIMIT 100"
      }
     }
    ]

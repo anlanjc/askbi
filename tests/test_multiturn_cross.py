@@ -1,12 +1,14 @@
-"""[1B6] 跨源多轮评测守门：三源结构 / 金标 spec 归属 / 冻结集零干扰 / runner 接线 ecommerce 零变化。
+"""[1B6] 跨源多轮评测守门（[1B7] 扩容 40 组）：三源结构 / 金标 spec 归属 / 冻结集零干扰 / runner 接线 ecommerce 零变化。
 
 红线对应：
 - 冻结评测集零字节：multiturn_deep.jsonl 与 dataset_v2_followup.json md5 钉死；
 - ecommerce 默认多轮行为零变化：runner 判分库接线在默认数据集下是恒等映射
   （get_spec("ecommerce").db_abs_path == settings.db_abs_path），judge_query 判定结果
   传/不传 db_path 完全一致；multiturn_deep 95 轮构建期自检复跑仍全清；
-- 跨源三文件（multiturn_cross_b/_c/_d.json）结构、场景模板覆盖、金标物理归属
-  （base_from 表名随 spec）、构建期自检全清由本文件程序化守住。
+- 跨源三文件（multiturn_cross_b/_c/_d.json）结构、场景模板覆盖（9 类 + [1B7] 移植 5 类
+  = 14 类并集）、金标物理归属（base_from 表名随 spec）、构建期自检全清由本文件程序化守住；
+- [1B7] 三文件未冻结但守门先钉：当前 40 组字节 md5 快照钉死（PINNED_MD5），重生成必须
+  有意更新；现存 22 组（[1B6] 首建）的前缀字节保留由构建脚本程序化断言 + 本文件 md5 双保险。
 
 DB 依赖：coffee/saas/hotel spec 库（data/askbi_b/c/d.duckdb）为本地构建产物，
 缺失时跳过（构建脚本 --check 兜底，与 tests/test_1b6_lane_b.py 同约定）。
@@ -32,12 +34,26 @@ CROSS_FILES = {
 SCENARIO_TEMPLATES = {
     "resolve_chain", "constraint_keep", "clarify_then_drill", "topic_switch",
     "topic_switch_cache", "role_mixed", "refusal_mixed", "clarify_mixed", "mixed_long",
+    # [1B7] 自 deep_v2 九类能力面移植跨源的 5 类新面
+    "double_suspend", "cache_boundary", "chain_deep", "constraint_deep", "refusal_downgrade",
 }
+
+# [1B7] 扩容后各源组数（coffee 8→14 / saas 7→13 / hotel 7→13）
+EXPECTED_GROUPS = {"coffee": 14, "saas": 13, "hotel": 13}
+TOTAL_GROUPS = 40
 
 # 冻结集字节钉死（[1B6] 批次开工时快照）：多轮 deep 95 轮与 followup 30 条语义零变化的前提
 FROZEN_MD5 = {
     "eval/multiturn_deep.jsonl": "153045e1276303db9178c3d95ee3bb2a",
     "eval/dataset_v2_followup.json": "2a41871891093a0b489c33bf87428e2b",
+}
+
+# [1B7] 跨源三文件未冻结但守门先钉（扩容重生成后快照；现存 22 组字节零漂移由构建脚本
+# 程序化断言 + 此 md5 双保险——重生成若改动现存组会同时打翻两条守门）
+PINNED_MD5 = {
+    "eval/multiturn_cross_b.json": "7231a1d0d3b5f8a80be2462c3783b1cf",
+    "eval/multiturn_cross_c.json": "d5ba424223a34382708bfbe48760d2b9",
+    "eval/multiturn_cross_d.json": "4aeac630b688d23db15ef958526920bf",
 }
 
 
@@ -62,18 +78,19 @@ def _turns_with_gold():
                     yield source, it["id"], tno, t["expect"]["gold_sql"]
 
 
-# ---- 1. 三文件结构（组数/轮数/条目形状） ----
+# ---- 1. 三文件结构（组数/轮数/条目形状；[1B7] 扩容 40 组断言） ----
 
 def test_cross_files_structure():
     total_groups = total_turns = 0
     scenarios: set[str] = set()
     for source, (rel, _db, _table) in CROSS_FILES.items():
         items = _cross_items(rel)
-        assert 6 <= len(items) <= 8, f"{source} 组数 {len(items)} 越界（要求 6-8）"
+        assert len(items) == EXPECTED_GROUPS[source], \
+            f"{source} 组数 {len(items)} != {EXPECTED_GROUPS[source]}"
         total_groups += len(items)
         for it in items:
             assert it["id"] and it["scenario"] in SCENARIO_TEMPLATES and it.get("role")
-            assert 3 <= len(it["turns"]) <= 5, f"{it['id']} 轮数越界（要求 3-5）"
+            assert 3 <= len(it["turns"]) <= 6, f"{it['id']} 轮数越界（要求 3-6）"
             for t in it["turns"]:
                 assert t.get("q")
                 exp = t["expect"]
@@ -82,9 +99,35 @@ def test_cross_files_structure():
                     assert exp.get("gold_sql"), f"{it['id']} answer 轮缺金标"
         scenarios |= {i["scenario"] for i in items}
         total_turns += sum(len(i["turns"]) for i in items)
-    assert 18 <= total_groups <= 24, f"合计组数 {total_groups} 越界"
-    assert 70 <= total_turns <= 110, f"合计轮数 {total_turns} 越界"
+    assert total_groups == TOTAL_GROUPS, f"三文件合计组数应为 {TOTAL_GROUPS}，实际 {total_groups}"
+    assert 150 <= total_turns <= 220, f"合计轮数 {total_turns} 越界"
     assert scenarios == SCENARIO_TEMPLATES, f"scenario 模板覆盖缺失：{SCENARIO_TEMPLATES - scenarios}"
+
+
+def test_cross_files_new_scenarios_expanded():
+    """[1B7] 三源扩容 22→40：新增 18 组且 deep_v2 五类新能力面逐类落源（每组能力钉子在场）。"""
+    ids: list[str] = []
+    new_area_groups: dict[str, list[str]] = {}
+    for rel, _db, _table in CROSS_FILES.values():
+        for it in _cross_items(rel):
+            ids.append(it["id"])
+            if it["scenario"] in {"double_suspend", "cache_boundary", "chain_deep",
+                                  "constraint_deep", "refusal_downgrade"}:
+                new_area_groups.setdefault(it["scenario"], []).append(it["id"])
+    assert len(ids) == TOTAL_GROUPS, f"跨源组 id 总数应为 {TOTAL_GROUPS}，实际 {len(ids)}"
+    assert len(ids) == len(set(ids)), "跨源组 id 存在重复"
+    for scen, gids in new_area_groups.items():
+        assert len(gids) == 3, f"新能力面 {scen} 应三源各 1 组（实际 {gids}）"
+    # 双挂起链钉子：suspend=true 标记 + 恰 2 个 suspend 轮
+    for rel, _db, _table in CROSS_FILES.values():
+        for it in _cross_items(rel):
+            if it["scenario"] == "double_suspend":
+                assert it.get("suspend") is True, f"{it['id']} 缺 suspend=true"
+                assert sum(1 for t in it["turns"] if t["expect"]["kind"] == "suspend") == 2
+            if it["scenario"] == "cache_boundary":
+                pins = [t["expect"].get("from_cache") for t in it["turns"]
+                        if t["expect"].get("from_cache") is not None]
+                assert True in pins and False in pins, f"{it['id']} 缓存边界须双向钉死（现钉 {pins}）"
 
 
 def test_cross_files_scenario_and_role_distribution():
@@ -194,6 +237,13 @@ def test_ecommerce_judge_db_is_identity_mapping(db_path):
 def test_frozen_multiturn_files_byte_identical(rel, expected):
     got = hashlib.md5((ROOT / rel).read_bytes()).hexdigest()
     assert got == expected, f"冻结集 {rel} 被改动（红线：冻结评测集零字节）"
+
+
+@pytest.mark.parametrize("rel, expected", sorted(PINNED_MD5.items()))
+def test_cross_files_pinned_md5(rel, expected):
+    """[1B7] 跨源三文件未冻结但守门先钉：当前 40 组字节 md5 快照，重生成必须有意更新本表。"""
+    got = hashlib.md5((ROOT / rel).read_bytes()).hexdigest()
+    assert got == expected, f"{rel} 与 [1B7] 扩容快照不符（未冻结可重生成，但须有意更新 PINNED_MD5）"
 
 
 # ---- 8. multiturn_deep 95 轮构建期自检复跑仍全清（ecommerce 语义零变化） ----

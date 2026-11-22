@@ -1,5 +1,5 @@
 {
- "_note": "跨源多轮评测集（[1B6]，2026-11-20）：hotel 源 7 组 × 3-5 轮（31 轮），scenario 模板复用 multiturn_deep 的 9 类（指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=hotel) 生成，判分库=askbi_d.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=hotel LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_d.json",
+ "_note": "跨源多轮评测集（[1B6] 三源首建 2026-11-20，[1B7] 扩容 2026-11-22）：hotel 源 13 组 × 3-6 轮（64 轮），scenario 模板 = multiturn_deep 的 9 类 + [1B7] 自 deep_v2 移植的 5 类能力面（双挂起链 double_suspend / 缓存指纹边界 cache_boundary / 实体链加深 chain_deep / 口径约束加深 constraint_deep / 拒答后降维 refusal_downgrade；指代消解词表已 spec 化——实体链换血用本源词表：'那外卖呢'coffee / '那旗舰版呢'saas / '那度假呢'hotel）。answer 轮金标由 compile_sql(role, spec=hotel) 生成，判分库=askbi_d.duckdb（scripts/build_multiturn_cross_source.py 可重建/自检）。判分复用 app.eval.runner.judge_query（db_path 随 settings.dataset 走）。跑分命令：DATASET=hotel LLM_PROVIDER=mock python scripts/run_multiturn_eval.py --dataset eval/multiturn_cross_d.json",
  "items": [
   {
    "id": "mcd01",
@@ -281,6 +281,298 @@
       "kind": "answer",
       "gold_sql": "SELECT COUNT(DISTINCT b.booking_id) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND rt.type_name = '套房'\nORDER BY value DESC\nLIMIT 100",
       "note_contains": "指代消解"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd08",
+   "scenario": "double_suspend",
+   "role": "boss",
+   "desc": "hotel 双挂起链：挂起→澄清间夜数出数→店型间夜数分组→新问题再挂起→澄清平均房价→房型房价收束",
+   "suspend": true,
+   "turns": [
+    {
+     "q": "最近入住情况怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "间夜数",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各酒店类型的间夜数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT h.hotel_type AS hotel_type, SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY h.hotel_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "最近生意表现怎么样",
+     "expect": {
+      "kind": "suspend"
+     }
+    },
+    {
+     "q": "平均房价",
+     "resume": true,
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE TRUE\nORDER BY value DESC\nLIMIT 100",
+      "merged_contains": "用户澄清"
+     }
+    },
+    {
+     "q": "上月各房型的平均房价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT rt.type_name AS room_type, (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY rt.type_name\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd09",
+   "scenario": "cache_boundary",
+   "role": "boss",
+   "desc": "hotel 缓存边界：度假间夜数复问命中→换指标房费收入不命中→店型换血（商务）不命中→店型房费收入分组",
+   "turns": [
+    {
+     "q": "上月度假店型的间夜数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '度假'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月度假店型的间夜数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '度假'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": true
+     }
+    },
+    {
+     "q": "上月度假店型的房费收入",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '度假'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false
+     }
+    },
+    {
+     "q": "那商务呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '商务'\nORDER BY value DESC\nLIMIT 100",
+      "from_cache": false,
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各酒店类型的房费收入",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT h.hotel_type AS hotel_type, SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY h.hotel_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd10",
+   "scenario": "chain_deep",
+   "role": "boss",
+   "desc": "hotel 三实体类型轮转链：region 华南→华北→hotel_type 度假→商务→room_type 大床→套房（指标随链切换）",
+   "turns": [
+    {
+     "q": "华南地区上月房费收入",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.region = '华南'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那华北呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.region = '华北'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "度假店型上月平均房价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '度假'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那商务呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.hotel_type = '商务'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "大床房型上月间夜数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND rt.type_name = '大床'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那套房呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND rt.type_name = '套房'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd11",
+   "scenario": "constraint_deep",
+   "role": "boss",
+   "desc": "hotel 口径约束加深：直销近6个月毛利率→旅行社换血（L6 保持）→显式切近12个月毛利额→协议换血（L12 继承）→渠道分组跟随",
+   "turns": [
+    {
+     "q": "直销渠道近6个月毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(sl.rooms * sl.nights * sl.unit_price)) - (SUM(sl.rooms * sl.nights * rt.room_cost))) / NULLIF((SUM(sl.rooms * sl.nights * sl.unit_price)), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND b.channel = '直销'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那旅行社呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT ((SUM(sl.rooms * sl.nights * sl.unit_price)) - (SUM(sl.rooms * sl.nights * rt.room_cost))) / NULLIF((SUM(sl.rooms * sl.nights * sl.unit_price)), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH) AND b.channel = '旅行社'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月旅行社渠道的毛利额",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) - (SUM(sl.rooms * sl.nights * rt.room_cost)) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND b.channel = '旅行社'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那协议呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) - (SUM(sl.rooms * sl.nights * rt.room_cost)) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH) AND b.channel = '协议'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月各渠道的毛利率",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT b.channel AS channel, ((SUM(sl.rooms * sl.nights * sl.unit_price)) - (SUM(sl.rooms * sl.nights * rt.room_cost))) / NULLIF((SUM(sl.rooms * sl.nights * sl.unit_price)), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH)\nGROUP BY b.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd12",
+   "scenario": "refusal_downgrade",
+   "role": "boss",
+   "desc": "hotel 满意度未采集拒答→降维问店型入住宾客数→亲子房价归因→大床换血→渠道预订量收束",
+   "turns": [
+    {
+     "q": "上月各酒店的客户满意度",
+     "expect": {
+      "kind": "refusal"
+     }
+    },
+    {
+     "q": "上月各酒店类型的入住宾客数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT h.hotel_type AS hotel_type, COUNT(DISTINCT b.guest_id) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY h.hotel_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "为什么上月亲子房型的平均房价下滑了",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND rt.type_name = '亲子'\nORDER BY value ASC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那大床呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND rt.type_name = '大床'\nORDER BY value ASC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "上月各渠道的预订量",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT b.channel AS channel, COUNT(DISTINCT b.booking_id) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY b.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    }
+   ]
+  },
+  {
+   "id": "mcd13",
+   "scenario": "mixed_long",
+   "role": "boss",
+   "desc": "hotel 六轮混合长流：店型房费收入趋势→华东预订量→华南换血→渠道间夜数趋势→显式区间平均房价→房型间夜数收束",
+   "turns": [
+    {
+     "q": "近6个月各店型的房费收入趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', b.checkin_date) AS month, h.hotel_type AS hotel_type, SUM(sl.rooms * sl.nights * sl.unit_price) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (5) MONTH)\nGROUP BY strftime('%Y-%m', b.checkin_date), h.hotel_type\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月华东地区的预订量",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT COUNT(DISTINCT b.booking_id) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.region = '华东'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "那华南呢",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT COUNT(DISTINCT b.booking_id) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH) AND h.region = '华南'\nORDER BY value DESC\nLIMIT 100",
+      "note_contains": "指代消解"
+     }
+    },
+    {
+     "q": "近12个月各渠道的间夜数趋势",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT strftime('%Y-%m', b.checkin_date) AS month, b.channel AS channel, SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (11) MONTH)\nGROUP BY strftime('%Y-%m', b.checkin_date), b.channel\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "2025年2月到7月的平均房价",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT (SUM(sl.rooms * sl.nights * sl.unit_price)) / NULLIF(SUM(sl.rooms * sl.nights), 0) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= '2025-02' AND strftime('%Y-%m', b.checkin_date) <= '2025-07'\nORDER BY value DESC\nLIMIT 100"
+     }
+    },
+    {
+     "q": "上月各房型的间夜数",
+     "expect": {
+      "kind": "answer",
+      "gold_sql": "SELECT rt.type_name AS room_type, SUM(sl.rooms * sl.nights) AS value\nFROM stay_lines sl JOIN bookings b ON sl.booking_id = b.booking_id JOIN hotels h ON b.hotel_id = h.hotel_id JOIN room_types rt ON sl.room_type_id = rt.room_type_id\nWHERE strftime('%Y-%m', b.checkin_date) >= strftime('%Y-%m', date_trunc('month', DATE '2026-09-01') - INTERVAL (0) MONTH)\nGROUP BY rt.type_name\nORDER BY value DESC\nLIMIT 100"
      }
     }
    ]

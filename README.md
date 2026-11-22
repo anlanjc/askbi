@@ -194,6 +194,14 @@ tests/          # 516 项测试（实跑口径，单一出处=EVIDENCE.md §4）
 
 "反问用户"从终结态升级为 **LangGraph interrupt 挂起点**：图在澄清点落盘、用户答案经 `Command(resume=...)` 注入后从断点续跑到出数（mock 实测：挂起→恢复→正确出数，问题并入澄清内容）。`CLARIFY_SUSPEND_ENABLED=1` 开启（关闭时原行为零变化）；API 端到端已通（thread_id + resume → clarify_pending SSE → 恢复出数）——装配三坑见 `docs/clarify_suspend_adr.md`。5 项测试（全量 77 绿）。
 
+## 管理面板（Web 工作台右上角）
+
+「管理面板」抽屉五个页签，把此前全部裸 JSON 的管理/观测面接上 UI：**任务**（列表+明细，answer/events 折叠回放）、**审计日志**（时间/actor/action/target/detail，`GET /api/admin/audit?limit=`）、**配置开关**（三个演示开关可写 `POST /api/admin/config`，当前值按审计记录推断——端点只写不读，诚实呈现；OWNER_CHECK_ENABLED/TENANT_MAP 属部署期变量只读展示）、**数据字典**（指标/维度/角色白名单）、**成本看板**（token 聚合+按租户分解）。`X-Admin-Token`/`X-Owner-Token` 在面板内填写——**只存 sessionStorage 前端态（关页即清，不落盘不进 cookie）**；属主校验开启时前端为全部 /api 请求自动带头。动态渲染全走 textContent（esc 先例纪律，无 innerHTML 注入面）。
+
+## 多租户（TENANT_MAP，默认空=单租户零变化）
+
+`TENANT_MAP='{"sk-a":"tenant-a","sk-b":"tenant-b"}'`（JSON）声明 api_key→租户映射：任务/审计落 `tenant` 归属，`/api/metrics?tenant=X` 按租户聚合（缺省=全局聚合+by_tenant 分解），tenant_map 的键同为合法 API key（租户 key 即租户凭证）。**与属主隔离两层正交**：X-API-Key 管用量归属（记账面），X-Owner-Token 管结果分发（权限面，403 fail-closed）——同租户内属主隔离照常生效。剩余面（per-tenant 配额/账单、metrics 租户查询鉴权）诚实留档 `docs/tenant_adr.md`；12 项测试在 `tests/test_tenant.py`。
+
 ## 多数据源接入（语义层注册表，AB-3）
 
 语义层不是硬编码：**维度/指标/取值白名单/NL 词表全部是可注册数据**（`app/data/registry.py` 的 `DatasetSpec`），编译器、提示词、DSL 校验、缓存指纹从 spec 取值，上层（图/节点/QA/评测 runner/MCP）零感知。仓库内置四套数据源、四套互不相同的物理模型，自证"换数据源不改上层"：

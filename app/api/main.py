@@ -50,13 +50,19 @@ app.add_middleware(
 
 @app.middleware("http")
 async def api_key_guard(request: Request, call_next):
-    """可选 API Key：留空不启用（演示友好），配置后所有 /api 请求必须携带。"""
+    """可选 API Key：留空不启用（演示友好），配置后所有 /api 请求必须携带。
+
+    多租户（PRODUCTION_GAP 2b）：tenant_map 非空时其键同为合法 API key（租户 key
+    即租户凭证，映射见 _resolve_tenant）；tenant_map 空（默认）时条件短路，判定
+    路径与原实现逐字一致。
+    """
     key = get_settings().api_key
     if (
         key
         and request.url.path.startswith("/api")
         and request.url.path != "/api/health"
         and request.headers.get("X-API-Key") != key
+        and request.headers.get("X-API-Key") not in get_settings().tenant_map
     ):
         return JSONResponse(status_code=401, content={"detail": "invalid or missing X-API-Key"})
     return await call_next(request)
@@ -170,6 +176,7 @@ async def ask(body: AskRequest, request: Request):
             enabled=get_settings().followup_enabled)
         ctx.set(body.session_id, question)   # 存改写后的完整问题作下轮上下文
     owner = _owner_hash(request)   # AB-HR2：开启时无 token → 401（落任务前拒绝）
+    tenant = _resolve_tenant(request)   # 多租户：单租户模式恒 None（任务记录零新增键）
 
     # E4②：澄清挂起拓扑（CLARIFY_SUSPEND_ENABLED=1 时启用挂起图 + thread 配置）
     suspend_on = get_settings().clarify_suspend_enabled
@@ -208,7 +215,7 @@ async def ask(body: AskRequest, request: Request):
         bound = get_task_store().thread_owner(body.thread_id)
         if bound is not None and not hmac.compare_digest(owner, bound):
             raise HTTPException(status_code=403, detail="not the owner of this thread")
-    task = get_task_store().create(question, body.role, owner=owner)
+    task = get_task_store().create(question, body.role, owner=owner, tenant=tenant)
     t0 = time.perf_counter()
     if suspend_on and owner is not None and not body.resume:
         get_task_store().bind_thread_owner(body.thread_id or task["id"], owner)
@@ -423,6 +430,21 @@ def _owner_hash(request: Request) -> str | None:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _resolve_tenant(request: Request) -> str | None:
+    """租户解析（PRODUCTION_GAP 2b 第二块拼图）：认证态（X-API-Key）→ tenant_id。
+
+    tenant_map 空（默认）= 单租户模式恒返回 None——任务/审计/metrics 全路径
+    零新增键，存量行为逐字零变化。非空 = 精确匹配映射租户；未出示/未匹配
+    → 缺省租户 "default"（未归属流量不丢失，进缺省租户桶可观测）。
+    与 _owner_hash 正交：tenant 管用量归属（X-API-Key），owner 管结果分发
+    （X-Owner-Token），同租户内属主隔离照常生效（两层叠加不互扰）。
+    """
+    tmap = get_settings().tenant_map
+    if not tmap:
+        return None
+    return tmap.get(request.headers.get("X-API-Key", ""), "default")
+
+
 def _require_owner(request: Request, task: dict) -> None:
     """thread 属主校验（AB-HR2，fail-closed）：开关关=不校验（零变化）；
     开=任务无绑定（开关开启前创建）、记录哈希与出示哈希不匹配 → 一律 403。"""
@@ -445,10 +467,18 @@ def _require_admin(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid or missing X-Admin-Token")
 
 
-def _audit_fn(action: str, target_type: str, target_id: str):
-    """生成审计回调（agentgate _audit(db, ...) 的同窗体形态）：由各变更方法在其锁窗口内调用。"""
+def _audit_fn(request: Request, action: str, target_type: str, target_id: str):
+    """生成审计回调（agentgate _audit(db, ...) 的同窗体形态）：由各变更方法在其锁窗口内调用。
+
+    多租户（PRODUCTION_GAP 2b）：租户模式（tenant_map 非空）下 detail 附带请求方
+    租户（谁代表哪个租户做的管理操作）；单租户模式恒 None → detail 零新增键，
+    审计行逐字零变化（test_audit 的 detail 全等断言是回归裁判）。
+    """
+    tenant = _resolve_tenant(request)
+
     def _record(detail: dict) -> None:
-        get_audit_log().record("admin", action, target_type, target_id, detail)
+        get_audit_log().record("admin", action, target_type, target_id,
+                               {**detail, "tenant": tenant} if tenant else detail)
     return _record
 
 
@@ -460,7 +490,7 @@ async def admin_tasks_clear(request: Request):
     """
     _require_admin(request)
     try:
-        info = get_task_store().clear(audit=_audit_fn("task.clear", "task_store", "*"))
+        info = get_task_store().clear(audit=_audit_fn(request, "task.clear", "task_store", "*"))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"audit write failed; task clear rolled back ({e})")
     return info
@@ -472,7 +502,7 @@ async def admin_cache_clear(request: Request):
     _require_admin(request)
     stats_before = get_query_cache().stats()
     try:
-        info = get_query_cache().clear(audit=_audit_fn("cache.clear", "query_cache", "*"))
+        info = get_query_cache().clear(audit=_audit_fn(request, "cache.clear", "query_cache", "*"))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"audit write failed; cache clear rolled back ({e})")
     return {**info, "enabled": stats_before["enabled"], "hit_rate_before": stats_before["hit_rate"]}
@@ -489,8 +519,12 @@ async def admin_config(body: AdminConfigRequest, request: Request):
     changes = {k: {"from": getattr(s, k), "to": v} for k, v in provided.items()}
     for k, v in provided.items():
         setattr(s, k, v)
+    tenant = _resolve_tenant(request)
+    detail = {"changes": changes}
+    if tenant:
+        detail["tenant"] = tenant   # 租户模式：管理操作归属租户入审计（单租户零新增键）
     try:
-        get_audit_log().record("admin", "config.update", "settings", "*", {"changes": changes})
+        get_audit_log().record("admin", "config.update", "settings", "*", detail)
     except Exception:  # noqa: BLE001  审计失败 → 写回原值（同事务语义，见 app/audit.py）
         for k, old in changes.items():
             setattr(s, k, old["from"])
@@ -517,9 +551,15 @@ async def schema():
 
 
 @app.get("/api/metrics")
-async def metrics():
-    """成本看板：token 记账聚合（预算路由的效果在这里可观测）。"""
-    return get_task_store().usage_stats()
+async def metrics(tenant: str | None = Query(default=None, min_length=1, max_length=100)):
+    """成本看板：token 记账聚合（预算路由的效果在这里可观测）。
+
+    多租户（PRODUCTION_GAP 2b）：?tenant=X 只聚合该租户任务（带 tenant 回显）；
+    缺省=全局聚合（形态与单租户时代逐字一致，存在租户数据时追加 by_tenant 分解）。
+    面板豁免不变：/api/metrics 属管理面口径端点，不做属主校验（与 /api/admin/*
+    同哲学，admin_token 门禁可选）。
+    """
+    return get_task_store().usage_stats(tenant=tenant)
 
 
 @app.get("/api/health")

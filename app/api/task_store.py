@@ -152,7 +152,8 @@ class TaskStore:
                 continue
         self._evict_if_over()   # ASKBI-1：载入同样受 200 上限约束（淘汰此前只在 create 触发）
 
-    def create(self, question: str, role: str, owner: str | None = None) -> dict:
+    def create(self, question: str, role: str, owner: str | None = None,
+               tenant: str | None = None) -> dict:
         t = {
             "id": uuid.uuid4().hex[:12],
             "question": question,
@@ -169,6 +170,12 @@ class TaskStore:
             # AB-HR2：属主绑定只在开关开启时存在（owner=SHA-256 哈希）——
             # 开关关时任务记录逐字节零变化（owner 键不出现）。
             t["owner"] = owner
+        if tenant:
+            # 多租户（PRODUCTION_GAP 2b 第二块拼图）：tenant 键只在租户模式
+            # （tenant_map 非空，API 层解析出非 None 租户）下出现——单租户模式
+            # 任务记录逐字节零变化（tenant 键不出现）。与 owner 正交：owner 管
+            # 结果分发校验，tenant 管用量归属，同租户内属主隔离照常生效。
+            t["tenant"] = tenant
         with self._lock:
             # ASK-3 修复（评审 2.0）：create/finish/set_feedback 曾不取锁，与 clear 的
             # 复合变更窗口竞态——finish 下标直接 KeyError 冲出 SSE 生成器，客户端
@@ -300,29 +307,59 @@ class TaskStore:
     def get(self, task_id: str) -> dict | None:
         return self._tasks.get(task_id)
 
-    def usage_stats(self) -> dict:
+    def usage_stats(self, tenant: str | None = None) -> dict:
+        """token 记账聚合（/api/metrics 的数据源）。
+
+        tenant=None（缺省）=全局聚合：聚合范围与响应形态同单租户时代逐字一致，
+        仅当库内存在带租户的任务时追加 by_tenant 分解（单租户模式零任务带
+        tenant 键 → 该键永不出现，响应零变化）。tenant=X=只聚合 tenant==X 的
+        任务（响应带 tenant 回显；未知租户=零任务聚合，不 404——幂等过滤语义）。
+        未归属任务（无 tenant 键）只进全局聚合，不进任何租户桶——诚实口径。
+        """
+        scope = list(self._tasks.values())
+        if tenant is not None:
+            scope = [t for t in scope if t.get("tenant") == tenant]
         total_prompt = total_completion = 0
         by_node: dict[str, dict] = {}
         feedback: dict[str, int] = {"up": 0, "down": 0}
-        for t in self._tasks.values():
+        by_tenant: dict[str, dict] = {}
+        for t in scope:
             fb = (t.get("feedback") or {}).get("value")
             if fb in feedback:
                 feedback[fb] += 1
+            task_prompt = task_completion = 0
             for node, u in (t.get("usage") or {}).items():
-                total_prompt += u.get("prompt_tokens", 0)
-                total_completion += u.get("completion_tokens", 0)
+                p, c = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
+                total_prompt += p
+                total_completion += c
+                task_prompt += p
+                task_completion += c
                 cur = by_node.setdefault(node, {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0})
-                cur["prompt_tokens"] += u.get("prompt_tokens", 0)
-                cur["completion_tokens"] += u.get("completion_tokens", 0)
+                cur["prompt_tokens"] += p
+                cur["completion_tokens"] += c
                 cur["calls"] += 1
-        return {
-            "tasks": len(self._tasks),
+            tn = t.get("tenant")
+            if tenant is None and tn is not None:
+                # 全局聚合附带租户分解（仅租户归属的任务；admin 面板 tenant 列的数据源）
+                agg = by_tenant.setdefault(
+                    tn, {"tasks": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+                agg["tasks"] += 1
+                agg["prompt_tokens"] += task_prompt
+                agg["completion_tokens"] += task_completion
+                agg["total_tokens"] += task_prompt + task_completion
+        stats = {
+            "tasks": len(scope),
             "total_tokens": total_prompt + total_completion,
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
             "by_node": by_node,
             "feedback": feedback,
         }
+        if tenant is not None:
+            stats["tenant"] = tenant
+        elif by_tenant:
+            stats["by_tenant"] = by_tenant
+        return stats
 
 
 _STORE: TaskStore | None = None

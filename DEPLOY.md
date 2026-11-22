@@ -50,5 +50,10 @@ git push -u origin main        # 本地已有 15 笔分模块提交，真实时�
 | `LLM_PROVIDER` | `mock` | mock 零成本；`openai_compatible` 需配 key |
 | `PROFILE` | `conservative` | `full` 一键开缓存/多轮/挂起（演示推荐） |
 | `API_KEY` | 空 | 配置后所有 /api 请求需 `X-API-Key` |
+| `ADMIN_TOKEN` | 空 | 配置后 /api/admin/* 需 `X-Admin-Token`（留空=开放但全审计） |
+| `OWNER_CHECK_ENABLED` | `false` | 属主隔离：开启后任务绑定 `X-Owner-Token`（非属主 403），docs/owner_isolation_adr.md |
+| `TENANT_MAP` | 空 | 多租户：api_key→租户 JSON 映射（如 `'{"sk-a":"tenant-a"}'`），任务/审计/metrics 按租户归属，docs/tenant_adr.md |
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` | - | 真模型三件套（DashScope 兼容模式已验证） |
 | `NO_PROXY` | - | 本机系统代理半死时需 `dashscope.aliyuncs.com`（见 EVIDENCE 真 bug #3） |
+
+**管理面板口径**：Web 工作台右上角「管理面板」含任务回放/审计日志/配置开关/数据字典/成本看板五个页签。`X-Admin-Token` 与 `X-Owner-Token` 在面板内填写，**只存浏览器 sessionStorage（前端态，关闭标签页即清空）**——不落盘、不进 cookie、不进 URL；属主校验开启时前端为全部 /api 请求自动带头。运行期可写开关仅三个演示项（POST /api/admin/config，from→to 全程入审计）；OWNER_CHECK_ENABLED / TENANT_MAP 属部署期环境变量（只读展示，无运行期读端点）。

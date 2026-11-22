@@ -70,6 +70,18 @@ class Settings(BaseSettings):
     # 属安全姿态开关而非演示功能——不进 PROFILE=full 自动开启清单。
     owner_check_enabled: bool = False
 
+    # 多租户（PRODUCTION_GAP 2b 第二块拼图）：api_key → tenant_id 声明式映射。
+    # 空 dict（默认）= 单租户模式：任务/审计/metrics 全路径零新增键（行为逐字零变化）；
+    # 非空 = 多租户模式：X-API-Key 在 map 中精确匹配 → 该 tenant_id（未出示/未匹配
+    # → 缺省租户 "default"，未归属流量不丢失）；tenant_map 的键同时成为合法 API key
+    # （api_key 鉴权开启时一并放行——租户 key 即租户凭证）。env 形态为 JSON：
+    # TENANT_MAP='{"sk-a":"tenant-a","sk-b":"tenant-b"}'。
+    # 任务记录键名 tenant；/api/metrics?tenant=X 按租户过滤聚合（缺省=全局聚合）。
+    # 与属主隔离两层正交：owner 管结果分发（X-Owner-Token），tenant 管用量归属
+    # （X-API-Key）——同租户内属主隔离照常生效。
+    # 正式租户体系（per-tenant 配额/账单/独立身份源）仍留档 PRODUCTION_GAP。
+    tenant_map: dict[str, str] = {}
+
     @property
     def db_abs_path(self) -> Path:
         p = Path(self.db_path)

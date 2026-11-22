@@ -16,6 +16,10 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-}
       - API_KEY=${API_KEY:-}
+      # [1B7] 管理面门禁与多租户（与 DEPLOY.md 清单对齐；均默认空/关=行为零变化）
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - OWNER_CHECK_ENABLED=${OWNER_CHECK_ENABLED:-false}
+      - TENANT_MAP=${TENANT_MAP:-}
       # 注（ASKBI-4）：ROLE 曾透传但全仓零消费（实际角色来自请求体）——死配置已删
     volumes:
       # 数据与任务日志持久化（重建容器不丢历史）
